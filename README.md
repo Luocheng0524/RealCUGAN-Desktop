@@ -8,7 +8,7 @@
 
 ## 下载
 
-**[下载 Windows x64 用户版 v0.0.1](https://github.com/Luocheng0524/RealCUGAN-Desktop/releases/download/v0.0.1/RealCUGAN_0.0.1_Windows_x64.zip)** · [查看发布页与源码包](https://github.com/Luocheng0524/RealCUGAN-Desktop/releases/tag/v0.0.1)
+**[下载 Windows x64 用户版 v0.0.2](https://github.com/Luocheng0524/RealCUGAN-Desktop/releases/download/v0.0.2/RealCUGAN_0.0.2_Windows_x64.zip)** · [查看发布页与源码包](https://github.com/Luocheng0524/RealCUGAN-Desktop/releases/tag/v0.0.2)
 
 [查看 v0.0.2 更新内容和升级步骤](CHANGELOG.md)
 
