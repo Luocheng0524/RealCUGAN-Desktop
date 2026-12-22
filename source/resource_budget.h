@@ -118,6 +118,11 @@ struct SharedControl {
 class GpuGate {
     Handle map_,mutex_;
     SharedControl* view_=nullptr;
+    // A failed critical section invalidates this batch only. Never reuse its count.
+    void failGate() noexcept {
+        InterlockedCompareExchange(&view_->stop,2,0);
+        processNotice("GPU gate synchronization failed; batch halted");
+    }
 public:
     GpuGate()=default;GpuGate(const GpuGate&)=delete;GpuGate& operator=(const GpuGate&)=delete;
     ~GpuGate(){close();}
@@ -137,27 +142,42 @@ public:
         InterlockedExchange(&view_->duty,std::clamp(duty,10,95));InterlockedExchange(&view_->pause,pause?1:0);
     }
     void cancel(){if(view_)InterlockedExchange(&view_->stop,1);}
+    void check()const {
+        LONG state=view_?InterlockedCompareExchange(&view_->stop,0,0):0;
+        if(state)throw std::runtime_error(state==2?"GPU gate synchronization failure":"CANCELLED");
+    }
     void begin() {
         if(!view_)return;
+        ULONGLONG since=GetTickCount64();
         for(;;) {
-            if(InterlockedCompareExchange(&view_->stop,0,0))throw std::runtime_error("CANCELLED");
+            check();
             DWORD wait=WaitForSingleObject(mutex_.get(),25);
-            if(wait==WAIT_ABANDONED){ReleaseMutex(mutex_.get());throw std::runtime_error("GPU control owner died");}
-            if(wait==WAIT_TIMEOUT)continue;
-            if(wait!=WAIT_OBJECT_0)throw std::runtime_error("GPU control wait failed");
+            if(wait==WAIT_TIMEOUT&&GetTickCount64()-since<5000)continue;
+            if(wait!=WAIT_OBJECT_0){
+                failGate();
+                if(wait==WAIT_ABANDONED)ReleaseMutex(mutex_.get());
+                throw std::runtime_error("GPU control lock unavailable");
+            }
             ULONGLONG now=GetTickCount64();
             bool enter=!view_->stop&&!view_->pause&&now>=view_->nextAllowed&&(!view_->active||now-view_->busyStart<100);
             if(enter){if(!view_->active)view_->busyStart=now;++view_->active;}
-            ReleaseMutex(mutex_.get());if(enter)return;Sleep(10);
+            if(!ReleaseMutex(mutex_.get())){failGate();check();}
+            if(enter)return;
+            Sleep(10);since=GetTickCount64();
         }
     }
     void end()noexcept {
         if(!view_)return;
-        DWORD wait=WaitForSingleObject(mutex_.get(),1000);
-        if(wait!=WAIT_OBJECT_0&&wait!=WAIT_ABANDONED)return;
-        if(view_->active>0&&--view_->active==0){ULONGLONG now=GetTickCount64();int duty=std::clamp((int)view_->duty,10,95);
+        DWORD wait=WaitForSingleObject(mutex_.get(),5000);
+        if(wait!=WAIT_OBJECT_0){
+            failGate();
+            if(wait==WAIT_ABANDONED)ReleaseMutex(mutex_.get());
+            return;
+        }
+        if(view_->active<=0)failGate();
+        else if(--view_->active==0){ULONGLONG now=GetTickCount64();int duty=std::clamp((int)view_->duty,10,95);
             view_->nextAllowed=now+std::max<ULONGLONG>(1,(now-view_->busyStart)*(100-duty)/duty);}
-        ReleaseMutex(mutex_.get());
+        if(!ReleaseMutex(mutex_.get()))failGate();
     }
 };
 struct GpuSample {uint64_t sampleId=0,sampleTick=0,previousId=0,previousTick=0;double previousUtilization=0;uint64_t capacity=0,used=0,application=0;double utilization=0;std::string source;std::map<DWORD,uint64_t> perProcess;};

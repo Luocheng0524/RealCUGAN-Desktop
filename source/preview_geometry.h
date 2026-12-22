@@ -25,17 +25,17 @@ inline bool hitDivider(float x,float y,float divider,float top,float height) {
 struct SmoothZoom {
     double position=0,target=0,velocity=0;
     bool active=false;
-    void reset(double scale){position=target=std::log(std::clamp(scale,.005,20.0));velocity=0;active=false;}
+    void reset(double scale){position=target=std::log(std::max(scale,1e-12));velocity=0;active=false;}
     double scale() const{return std::exp(position);}
-    void wheel(int steps){target=std::clamp(target+steps*std::log(1.15),std::log(.005),std::log(20.0));active=true;}
+    void wheel(int steps){double next=target+steps*std::log(1.15);
+        target=std::clamp(next,std::min(target,std::log(.005)),std::max(target,std::log(20.0)));
+        active=target!=position||velocity!=0;}
     void advance(double seconds){
         if(!active||seconds<=0)return;
         constexpr double omega=80;
         double error=position-target,coefficient=velocity+omega*error,decay=std::exp(-omega*seconds);
         position=target+(error+coefficient*seconds)*decay;
         velocity=(velocity-omega*coefficient*seconds)*decay;
-        if(position<std::log(.005)){position=std::log(.005);velocity=0;}
-        if(position>std::log(20.0)){position=std::log(20.0);velocity=0;}
         if(std::abs(position-target)<1e-6&&std::abs(velocity)<1e-4){position=target;velocity=0;active=false;}
     }
 };
@@ -47,10 +47,10 @@ struct Rect { float x, y, w, h; };
 inline bool intersects(Rect a,Rect b) {
     return a.x+a.w>b.x&&a.x<b.x+b.w&&a.y+a.h>b.y&&a.y<b.y+b.h;
 }
-struct TileRegion {uint32_t x,y,w,h,uploadX,uploadY,uploadW,uploadH;};
+struct TileRegion {uint32_t uploadX,uploadY,uploadW,uploadH;};
 inline TileRegion tileRegion(uint32_t x,uint32_t y,uint32_t w,uint32_t h,uint32_t imageW,uint32_t imageH) {
     uint32_t left=x?x-1:0,top=y?y-1:0;
     uint32_t right=std::min(imageW,x+w+1),bottom=std::min(imageH,y+h+1);
-    return {x,y,w,h,left,top,right-left,bottom-top};
+    return {left,top,right-left,bottom-top};
 }
 }

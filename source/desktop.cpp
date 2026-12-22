@@ -1,3 +1,4 @@
+#include <array>
 #include <map>
 // 原生 Win32/GDI+ 窗口，无浏览器与本地服务器。
 // 主窗口负责图片读写、预览和任务控制；CPU/GPU 推理由独立子进程完成。
@@ -151,7 +152,7 @@ struct BatchCardCacheKey {
 };
 std::vector<BatchCardCacheKey> batchCardCacheKeys;
 bool batchPreviewMode=false;
-size_t batchPreviewIndex=0;
+size_t batchPreviewIndex=0,requestedPreview=SIZE_MAX;
 std::unique_ptr<Pixels> batchPreviewSource,batchPreviewOutput;
 std::wstring status=L"准备就绪 · 所有图片均在本机处理", lastSaved;
 int scale=2, noise=-1, mode=OVERLAY, resultScale=2, resultNoise=-1, progress=0;
@@ -173,7 +174,8 @@ int effectiveThreads(){return Hardware::chooseThreads(hardware.available,hardwar
 int wheelRemainder=0;
 Preview::SmoothZoom smoothZoom;
 HANDLE frameTimer=nullptr;
-bool frameArmed=false;
+bool frameArmed=false,interactionDirty=false;
+
 double zoomClock=0,nextFrameTime=0,frameInterval=1.0/60;
 float zoomAnchorX=0,zoomAnchorY=0,zoomFractionX=0,zoomFractionY=0;
 double monotonicSeconds(){static const double frequency=[](){LARGE_INTEGER v;QueryPerformanceFrequency(&v);return double(v.QuadPart);}();
@@ -184,7 +186,14 @@ LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* exception) {
     if(Batch::emergencyWriteFailed.load())MessageBoxW(nullptr,L"故障日志写入失败，请检查程序目录的 logs 权限和磁盘空间。",L"Real-CUGAN",MB_OK|MB_ICONERROR);
     return EXCEPTION_EXECUTE_HANDLER;
 }
-void stopSmoothZoom(){smoothZoom.active=false;smoothZoom.velocity=0;frameArmed=false;if(frameTimer)CancelWaitableTimer(frameTimer);}
+void refreshFrameInterval(){
+    MONITORINFOEXW info{};info.cbSize=sizeof(info);
+    DEVMODEW display{};display.dmSize=sizeof(display);
+    if(GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&info)&&
+       EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&display)&&display.dmDisplayFrequency>=30)
+        frameInterval=1.0/std::clamp(double(display.dmDisplayFrequency),30.0,240.0);
+}
+void stopSmoothZoom(){interactionDirty=false;smoothZoom.active=false;smoothZoom.velocity=0;frameArmed=false;if(frameTimer)CancelWaitableTimer(frameTimer);}
 
 HWND previewWindow=nullptr;
 Realtime::Renderer realtimePreview;
@@ -192,9 +201,67 @@ std::thread previewSetup;
 std::unique_ptr<Realtime::Renderer> preparedPreview;
 std::atomic<bool> previewSetupDone{true};
 bool previewSetupBusy=false,previewSetupFailed=false;
+unsigned setupFailures=0;
+ULONGLONG setupRetryAt=0;
+Realtime::Recovery recovery;
+struct ViewSnapshot {
+    bool fit=true;float ratio=1,x=0,y=0,divider=.5f;int comparison=OVERLAY;
+} singleView;
+std::vector<Batch::Device> computeDevices,pendingComputeDevices;
+struct PreviewStats {
+    struct Timing {
+        uint64_t bins[501]{},count=0;double total=0;
+        void record(double ms){++count;total+=ms;++bins[(size_t)std::clamp(std::ceil(ms),0.,500.)];}
+        unsigned percentile(unsigned p)const{uint64_t n=0;for(unsigned i=0;i<=500;++i){n+=bins[i];if(n*100>=count*p)return i;}return 500;}
+    } timing[3];
+    unsigned hardware=0,cpuD2D=0,hits=0,attempts=0,held=0,blits=0;
+    static constexpr size_t reasons=(size_t)Batch::PreviewReason::Count;
+    unsigned counts[reasons]{};Batch::PreviewDecision last[reasons]{};
+    Realtime::Diagnostics adapterInfo;LUID luid{};bool uma=false;uint64_t capacity=0;
+    void identity(const Realtime::Renderer& r){
+        adapterInfo=r.diagnostics();luid=r.adapter().luid;uma=r.adapter().unified;capacity=r.adapter().capacity;
+    }
+    void observe(const Realtime::Renderer& r,bool setup,bool ok){
+        if(!enabled)return;
+        auto info=r.diagnostics();auto d=info.decision;
+        if(setup)identity(r);
+        else {
+            attempts+=info.attempted;uploads+=info.uploaded;
+            if(ok){++(r.hardware()?hardware:cpuD2D);hits+=!info.attempted;}
+            else if(!r.wasDeferred())d.reason=Batch::PreviewReason::Device;
+        }
+        auto i=(size_t)d.reason;++counts[i];last[i]=d;
+    }
+    bool enabled=false;
+    unsigned wheel=0,frames=0,software=0,limited=0,denied=0,setups=0,failures=0,uploads=0;
+    double worstMs=0;
+    void save()const noexcept{
+        if(!enabled)return;
+        try{
+            const auto path=logsDir+L"\\preview-"+std::to_wstring(GetCurrentProcessId())+L".log";
+            if(FILE* file=_wfopen(path.c_str(),L"ab")){
+                fprintf(file,"refresh_hz=%.2f wheel=%u scheduled=%u software_gdi=%u throttled=%u deferred=%u setups=%u failures=%u uploads=%u worst_frame_ms=%.3f\r\n",
+                    1/frameInterval,wheel,frames,software,limited,denied,setups,failures,uploads,worstMs);
+                fprintf(file,"luid=%ld:%lu identity=%s uma=%d dedicated=%llu shared=%llu capacity=%llu gpu_d2d=%u cpu_d2d=%u hits=%u attempts=%u\r\n",
+                    luid.HighPart,luid.LowPart,adapterInfo.identity,int(uma),adapterInfo.dedicated,adapterInfo.shared,capacity,hardware,cpuD2D,hits,attempts);
+                fprintf(file,"held=%u cached_gdi=%u\r\n",held,blits);
+                const char* names[]={"ready","missing","initializing","failed","stale","capacity","memory","surface","upload","device","limited"};
+                static_assert(std::size(names)==reasons);
+                for(size_t i=0;i<reasons;++i)if(counts[i]){
+                    auto d=last[i];fprintf(file,"reason=%s count=%u last_age_ms=%llu limit=%llu projected=%llu requested=%llu interval_ms=%u\r\n",
+                        names[i],counts[i],d.age,d.limit,d.projectedBytes,d.requested,d.interval);
+                }
+                for(int i=0;i<3;++i){const auto& t=timing[i];
+                    fprintf(file,"scheduled_kind=%s count=%llu mean_ms=%.3f p95_ms_cap500=%u p99_ms_cap500=%u\r\n",
+                        i==0?"zoom_in":i==1?"zoom_out":"other",t.count,t.count?t.total/t.count:0.,t.percentile(95),t.percentile(99));}
+                fclose(file);
+            }
+        }catch(...){}
+    }
+} previewStats;
 UINT previewSetupWidth=0,previewSetupHeight=0;
 float previewSetupDpi=1;
-std::atomic<bool> preparedPreviewDeferred{false};
+Batch::PreviewReason setupReason=Batch::PreviewReason::Device; // Read only after join.
 bool previewBudgetFallback=false;
 void joinPreviewSetup() {
     if(!previewSetup.joinable())return;
@@ -208,23 +275,23 @@ void joinPreviewSetup() {
 }
 void requestPreviewSetup(HWND target) {
     if(inSizeMove||previewDisplaySuspended()||previewSetupBusy||previewSetupFailed||realtimePreview.ready()||closing)return;
-    joinPreviewSetup();previewSetupBusy=true;previewSetupDone.store(false,std::memory_order_release);
+    ++previewStats.setups;joinPreviewSetup();previewSetupBusy=true;previewSetupDone.store(false,std::memory_order_release);
     RECT bounds{};GetClientRect(target,&bounds);
     previewSetupWidth=std::max(1L,bounds.right);previewSetupHeight=std::max(1L,bounds.bottom);previewSetupDpi=dpi;
-    preparedPreviewDeferred=false;
+    setupReason=Batch::PreviewReason::Device;
     try {
         float density=dpi;HWND owner=window;
-        previewSetup=std::thread([target,owner,density](){
+        previewSetup=std::thread([target,owner,density,devices=computeDevices](){
             HRESULT apartment=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
             try {
                 auto renderer=std::make_unique<Realtime::Renderer>();renderer->setBudget(&appBudget,&gpuBudget);
-                if(renderer->prepare(target,density)){preparedPreview=std::move(renderer);preparedPreviewDeferred=false;}
-                else {preparedPreviewDeferred=renderer->wasDeferred();preparedPreview.reset();}
+                if(renderer->prepare(target,density,devices)){preparedPreview=std::move(renderer);}
+                else {if(renderer->wasDeferred())setupReason=renderer->diagnostics().decision.reason;preparedPreview.reset();}
             }catch(...){preparedPreview.reset();}
             if(SUCCEEDED(apartment))CoUninitialize();
             previewSetupDone.store(true,std::memory_order_release);PostMessageW(owner,WM_PREVIEW_READY,0,0);
         });
-    } catch(...) {previewSetupBusy=false;previewSetupFailed=true;previewSetupDone.store(true,std::memory_order_release);}
+    } catch(...) {++setupFailures;setupRetryAt=GetTickCount64()+1000;previewSetupBusy=false;previewSetupFailed=true;previewSetupDone.store(true,std::memory_order_release);}
 }
 float splitGrabOffset=0;
 float split=.5f, zoom=1, panX=0,panY=0, mouseX=0,mouseY=0;
@@ -246,15 +313,15 @@ bool batchExportBusy=false;
 bool batchLocked(){return batchPhase!=Batch::Phase::Stopped||batchExportBusy;}
 uint64_t batchGeneration=0,previewGeneration=0;
 constexpr UINT_PTR BATCH_EVENT_TIMER=23,CLOSE_POLL_TIMER=24,PREVIEW_RETRY_TIMER=25,PREVIEW_RESIZE_TIMER=26;
-bool batchStopPending=false,batchStopCancelled=false;
-std::vector<Batch::Device> computeDevices,pendingComputeDevices;
+
+
 std::string computeDiagnostics,pendingComputeDiagnostics;
 std::wstring requestedGpuKey;
 int requestedConcurrency=1;
 Batch::Device batchDisplayDevice;
 int batchDisplayConcurrency=1;
 std::vector<std::wstring> retiredCaches;
-void releaseBatchPreviewBuffers(){batchPreviewSource.reset();batchPreviewOutput.reset();batchPreviewLease.reset();realtimePreview.clearImages();}
+void releaseBatchPreviewBuffers(){requestedPreview=SIZE_MAX;batchPreviewSource.reset();batchPreviewOutput.reset();batchPreviewLease.reset();realtimePreview.clearImages();}
 void retireCache(const std::wstring& path) {
     auto prefix=batchSession.root()+L"\\";
     if(path.empty()||batchSession.root().empty()||path.compare(0,prefix.size(),prefix)!=0)return;
@@ -302,7 +369,13 @@ struct BackBuffer {
         using std::swap;swap(dc,next.dc);swap(bitmap,next.bitmap);swap(original,next.original);swap(w,next.w);swap(h,next.h);swap(memory,next.memory);
         return true;
     }
-} backBuffer;
+} backBuffer,softwareFrame;
+ULONGLONG previewRetryDue=0;
+void retryPreview(UINT delay){
+    auto due=GetTickCount64()+delay;
+    if(!closing&&!previewDisplaySuspended()&&(!previewRetryDue||due<previewRetryDue)&&
+       SetTimer(window,PREVIEW_RETRY_TIMER,delay,nullptr))previewRetryDue=due;
+}
 std::map<int,std::unique_ptr<BackBuffer>> buttonBuffers;
 HDWP layoutBatch=nullptr;
 struct Placement {HWND child;int x,y,w,h;};
@@ -336,11 +409,11 @@ void repaintRegion(RectF r) {
     RECT physical{(LONG)floor(r.X*dpi),(LONG)floor(r.Y*dpi),(LONG)ceil(r.GetRight()*dpi),(LONG)ceil(r.GetBottom()*dpi)};
     InvalidateRect(window,&physical,FALSE);
 }
-void repaintPreview() {if(previewWindow)InvalidateRect(previewWindow,nullptr,FALSE);repaintRegion(RectF(312,clientH-68,std::max(1.f,clientW-336),24));}
+void repaintPreview() {if(previewWindow)InvalidateRect(previewWindow,nullptr,FALSE);if(page==Page::Single)repaintRegion(RectF(312,clientH-68,std::max(1.f,clientW-336),24));}
 void deferPreviewResize() {
     previewResizePending=true;
     previewResizeReadyAt=GetTickCount64()+120;
-    KillTimer(window,PREVIEW_RETRY_TIMER);KillTimer(window,PREVIEW_RESIZE_TIMER);
+    KillTimer(window,PREVIEW_RETRY_TIMER);previewRetryDue=0;KillTimer(window,PREVIEW_RESIZE_TIMER);
     if(!closing&&!resizingWindow&&!IsIconic(window)&&!SetTimer(window,PREVIEW_RESIZE_TIMER,120,nullptr)) {
         previewResizePending=false;Batch::emergency("preview resize timer unavailable");
         if(previewSetupBusy&&previewSetupDone.load(std::memory_order_acquire))PostMessageW(window,WM_PREVIEW_READY,0,0);
@@ -356,7 +429,7 @@ void invalidateSuspendedPreview(){
 }
 // 单独处理页的进度模块位于左侧栏 y=430～476，不能继续刷新旧版 y=538 区域。
 void repaintProgress() {repaintRegion(sidebar.progress);}
-void repaintBatchProgress() {repaintRegion(sidebar.progress);}
+
 RectF batchDragCanvas() {return RectF(294,84,std::max(1.f,clientW-294),std::max(1.f,clientH-126));}
 void dirtyBatchCard(RectF r) {
     // Include the floating outline, antialiasing and shadow, but never
@@ -516,11 +589,11 @@ long batchEstimatedRemainingMs() {
     return (long)std::clamp((total-finished)*elapsed/finished*1000.0,0.0,2147483000.0);
 }
 Pixels* activePreviewSource() {
-    if(page==Page::Batch&&batchPreviewMode)return batchPreviewSource.get();
+    if(page==Page::Batch)return batchPreviewMode?batchPreviewSource.get():nullptr;
     return source.get();
 }
 Pixels* activePreviewOutput() {
-    if(page==Page::Batch&&batchPreviewMode&&batchPreviewIndex<batchItems.size())return batchPreviewOutput.get();
+    if(page==Page::Batch)return batchPreviewMode&&batchPreviewIndex<batchItems.size()?batchPreviewOutput.get():nullptr;
     return output.get();
 }
 bool batchItemPreviewable(size_t index) {
@@ -532,16 +605,13 @@ bool hasSuccessfulBatchResults() {
             return true;
     return false;
 }
-bool batchResultsReady() {
-    // 批处理被取消后允许使用已经成功完成的结果；未完成项目不阻塞预览或导出。
-    return hasSuccessfulBatchResults();
-}
+
 bool loadBatchPreviewSource(size_t index) {
     if(!batchItemPreviewable(index))return false;
     const auto& item=batchItems[index];Batch::PreviewRequest request;
     request.batch=batchGeneration;request.index=index;request.source=item.path;request.png=item.cache;
     request.w=item.w;request.h=item.h;request.resultW=item.resultW;request.resultH=item.resultH;
-    try {previewGeneration=batchPreviewLoader.request(std::move(request));status=L"正在加载完成项预览…";repaint();return true;}
+    try {previewGeneration=batchPreviewLoader.request(std::move(request));requestedPreview=index;status=L"正在加载完成项预览…";repaint();return true;}
     catch(...){status=L"无法启动预览加载";repaint();return false;}
 }
 // 交互只更新状态和合并重绘请求；不创建或重新采样预览位图。
@@ -694,35 +764,7 @@ void setButtonVisible(int id,bool visible) {
 void updateButtons() {
     layout();
     for(auto& b:buttons) {
-        bool enabled=true;
-        if(page==Page::Single)switch(b.id) {
-            case OPEN:case SCALE2:case SCALE3:case DENOISE: enabled=!busy;break;
-            case CONSERVATIVE:case CLEAN:enabled=!busy&&scale==2;break;
-            case RUN:enabled=source&&!busy;break;
-            case SAVE:enabled=output&&!busy;break;
-            case CANCEL:enabled=busy;break;
-            case CLEAR_IMAGE:enabled=source&&!busy;break;
-            case OVERLAY:case ORIGINAL:case RESULT:enabled=output!=nullptr;break;
-            case FIT:case ACTUAL:case ZOOM200:enabled=source!=nullptr;break;
-            case PAGE_SWITCH:enabled=!busy;break;
-            case SETTINGS:enabled=true;break;
-            default:break;
-        } else switch(b.id) {
-            case SETTINGS: enabled=true;break;
-            case LOCK_LEFT: enabled=batchPreviewMode;break;
-            case PAGE_SWITCH: enabled=!batchLocked();break;
-            case BATCH_RUN: enabled=!batchLocked()&&selectedBatchCount()>0;break;
-            case BATCH_CANCEL: enabled=batchExportBusy||(batchPhase!=Batch::Phase::Stopped&&batchPhase!=Batch::Phase::Cancelling);break;
-            case BATCH_EXPORT: enabled=!batchLocked()&&hasSuccessfulBatchResults();break;
-            case BATCH_PREVIEW: enabled=!batchPreviewMode&&batchResultsReady();break;
-            case BATCH_PREV:case BATCH_NEXT:case BATCH_BACK: enabled=batchPreviewMode;break;
-            case SCALE2:case SCALE3:case DENOISE: enabled=!batchLocked()&&!batchPreviewMode;break;
-            case CONSERVATIVE:case CLEAN: enabled=!batchLocked()&&!batchPreviewMode&&scale==2;break;
-            case BATCH_CLEAR:enabled=!batchLocked()&&!batchItems.empty();break;
-            case OVERLAY:case ORIGINAL:case RESULT:case FIT:case ACTUAL:case ZOOM200: enabled=batchPreviewMode&&activePreviewSource()&&activePreviewOutput();break;
-            default:enabled=false;break;
-        }
-        enabled=enabled&&canExecute(b.id);
+        const bool enabled=canExecute(b.id);
         if(bool(IsWindowEnabled(b.hwnd))!=enabled)EnableWindow(b.hwnd,enabled);
         InvalidateRect(b.hwnd,nullptr,FALSE);
     }
@@ -794,14 +836,21 @@ RectF imageRect() {
     float w=iw*ratio,h=ih*ratio;
     return RectF(v.X+(v.Width-w)/2+panX,v.Y+(v.Height-h)/2+panY,w,h);
 }
-void resetView() {stopSmoothZoom();wheelRemainder=0;fitView=true;panX=panY=0;split=.5f;viewChanged();}
-// 一次只保留下一帧的唤醒时间，按显示器刷新率调度；不积压旧帧。
+void resetView() {stopSmoothZoom();draggingPan=draggingSplit=false;
+    if(GetCapture()==window&&!batchDrag.active&&!batchDrag.pending)ReleaseCapture();
+    recovery.reset();wheelRemainder=0;fitView=true;panX=panY=0;split=.5f;viewChanged();}
+// 输入只更新状态。每个时限最多唤醒一次，跳过过期时限。
+void advanceZoom(double now);
 void armZoomFrame(){
-    if(!smoothZoom.active||!frameTimer)return;
+    if(frameArmed||(!interactionDirty&&!smoothZoom.active))return;
     double now=monotonicSeconds();
-    if(nextFrameTime<=now)nextFrameTime=now+frameInterval;
+    if(nextFrameTime<now)nextFrameTime=now;
     LARGE_INTEGER due;due.QuadPart=-std::max<LONGLONG>(1,(LONGLONG)((nextFrameTime-now)*10000000));
-    frameArmed=SetWaitableTimer(frameTimer,&due,0,nullptr,nullptr,FALSE)!=FALSE;
+    frameArmed=frameTimer&&SetWaitableTimer(frameTimer,&due,0,nullptr,nullptr,FALSE);
+    if(!frameArmed){
+        if(smoothZoom.active){smoothZoom.position=smoothZoom.target;smoothZoom.velocity=0;advanceZoom(now);}
+        stopSmoothZoom();repaintPreview();
+    }
 }
 void advanceZoom(double now){
     smoothZoom.advance(std::max(0.0,now-zoomClock));zoomClock=now;
@@ -813,24 +862,44 @@ void advanceZoom(double now){
     panY=Preview::anchoredPan(zoomAnchorY,v.Y,v.Height,ih,zoom,zoomFractionY);
 }
 void renderZoomFrame(){
-    frameArmed=false;if(!activePreviewSource()||!smoothZoom.active)return;
-    if(closing||previewDisplaySuspended()){stopSmoothZoom();return;}
-    advanceZoom(monotonicSeconds());repaintPreview();
+    frameArmed=false;
+    if(closing||!imageViewVisible()||previewDisplaySuspended()||inSizeMove){stopSmoothZoom();return;}
+    if(!smoothZoom.active&&!interactionDirty)return;
+    const auto beginFrame=monotonicSeconds();++previewStats.frames;
+    const double before=smoothZoom.position;
+    if(smoothZoom.active)advanceZoom(beginFrame);
+    const int direction=smoothZoom.position>before?0:smoothZoom.position<before?1:2;
+    interactionDirty=false;repaintPreview();
     if(previewWindow)UpdateWindow(previewWindow);
-    if(smoothZoom.active){nextFrameTime+=frameInterval;armZoomFrame();}
+    const double now=monotonicSeconds();
+    if(previewStats.enabled)previewStats.timing[direction].record((now-beginFrame)*1000);
+    previewStats.worstMs=std::max(previewStats.worstMs,(now-beginFrame)*1000);
+    nextFrameTime+=frameInterval;
+    // A late frame may yield immediately. Never replay missed deadlines.
+    if(nextFrameTime<now)nextFrameTime=now;
+    armZoomFrame();
 }
-void paintSoftwarePreview(HDC dc) {
+bool drawSoftwareFrame(HDC dc) {
     auto view=viewport(),r=imageRect();r.X-=view.X;r.Y-=view.Y;
     Graphics g(dc);g.ScaleTransform(dpi,dpi);g.SetSmoothingMode(SmoothingModeAntiAlias);g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
     fill(g,RectF(0,0,view.Width,view.Height),Color(255,244,246,250));roundRect(g,RectF(0,0,view.Width,view.Height),Color(255,233,237,243),10);
     GraphicsPath clip;float w=view.Width,h=view.Height;
     clip.AddArc(RectF(0,0,20,20),180,90);clip.AddArc(RectF(w-20,0,20,20),270,90);clip.AddArc(RectF(w-20,h-20,20,20),0,90);clip.AddArc(RectF(0,h-20,20,20),90,90);clip.CloseFigure();g.SetClip(&clip);
     auto* original=activePreviewSource();auto* result=activePreviewOutput();
-    if(!original||!original->bitmap)return;
+    if(!original||!original->bitmap)return false;
     auto saved=g.Save();g.SetClip(r,CombineModeIntersect);
-    for(int y=0;y<(int)h;y+=12)for(int x=0;x<(int)w;x+=12)fill(g,RectF((float)x,(float)y,12,12),((x/12+y/12)%2)?Color(255,250,251,253):Color(255,223,228,236));
+    static auto checkerPixels=[]{
+        std::array<UINT,24*24> pixels{};
+        for(int y=0;y<24;++y)for(int x=0;x<24;++x)
+            pixels[y*24+x]=(x/12+y/12)%2?0xfffafbfd:0xffdfe4ec;
+        return pixels;
+    }();
+    Bitmap tile(24,24,96,PixelFormat32bppARGB,(BYTE*)checkerPixels.data());
+    TextureBrush pattern(&tile,WrapModeTile);
+    if(g.FillRectangle(&pattern,0.f,0.f,w,h)!=Ok)return false;
     g.Restore(saved);g.SetInterpolationMode(InterpolationModeBilinear);
-    auto draw=[&](Pixels* pixels,RectF region){if(!pixels||!pixels->bitmap)return;auto state=g.Save();g.SetClip(region,CombineModeIntersect);g.DrawImage(pixels->bitmap.get(),r);g.Restore(state);};
+    bool painted=true;
+    auto draw=[&](Pixels* pixels,RectF region){if(!pixels||!pixels->bitmap){painted=false;return;}auto state=g.Save();g.SetClip(region,CombineModeIntersect);if(g.DrawImage(pixels->bitmap.get(),r)!=Ok)painted=false;g.Restore(state);};
     if(!result||mode==ORIGINAL)draw(original,RectF(0,0,w,h));
     else if(mode==RESULT)draw(result,RectF(0,0,w,h));
     else {
@@ -840,6 +909,32 @@ void paintSoftwarePreview(HDC dc) {
     }
     roundRect(g,RectF(14,14,200,25),Color(235,24,34,51),6);
     text(g,previewSetupBusy?L"正在准备图像预览…":L"软件预览",RectF(22,14,184,25),FONT_SECONDARY,Color::White);
+    return painted;
+}
+void paintSoftwarePreview(HDC dc){
+    realtimePreview.invalidatePresentation();
+    RECT rect{};GetClientRect(previewWindow,&rect);
+    int w=rect.right,h=rect.bottom;
+    auto* src=activePreviewSource();auto* dst=activePreviewOutput();
+    const auto key=std::make_tuple(src?src->serial:0,dst?dst->serial:0,w,h,dpi,mode,previewSetupBusy);
+    auto r=imageRect();const auto view=std::make_tuple(r.X,r.Y,r.Width,r.Height,split);
+    static std::decay_t<decltype(key)> previous{};
+    static std::decay_t<decltype(view)> previousView{};
+    static ULONGLONG next=0;
+    auto now=GetTickCount64();
+    bool moving=smoothZoom.active||draggingPan||draggingSplit;
+    if(softwareFrame.dc&&previous==key&&(previousView==view||(moving&&now<next))){
+        if(previousView!=view)retryPreview((UINT)(next-now));
+        if(BitBlt(dc,0,0,w,h,softwareFrame.dc,0,0,SRCCOPY)){++previewStats.blits;return;}
+    }
+    previous={};++previewStats.software;
+    if(softwareFrame.ensure(dc,w,h)&&drawSoftwareFrame(softwareFrame.dc)&&
+       BitBlt(dc,0,0,w,h,softwareFrame.dc,0,0,SRCCOPY)){
+        previous=key;previousView=view;next=GetTickCount64()+33;return;
+    }
+    // Never clear a previously displayed frame on an allocation failure.
+    status=L"预览缓冲不可用，请缩小窗口或释放内存后重试";
+    repaintRegion(RectF(0,clientH-36,clientW,36));
 }
 // 预览窗口独立呈现，主窗口刷新按钮或进度不会覆盖预览。
 LRESULT previewProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
@@ -852,35 +947,62 @@ LRESULT previewProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             // Resize is a lightweight path, before setup, admission, uploads or software DrawImage.
             // Keep the current texture caches intact until the final surface dimensions settle.
             if(previewDisplaySuspended()){
+                realtimePreview.invalidatePresentation();
                 RECT r;GetClientRect(hwnd,&r);HBRUSH bg=CreateSolidBrush(RGB(233,237,243));
                 FillRect(ps.hdc,&r,bg);DeleteObject(bg);paintEnd.finish();return 0;}
             // Moving a window changes no preview geometry. Keep its presented
             // surface intact, without device work or large software scaling.
             if(inSizeMove){paintEnd.finish();return 0;}
-            if(!realtimePreview.ready()) {
-                requestPreviewSetup(hwnd);
-                if(previewSetupBusy){RECT r;GetClientRect(hwnd,&r);HBRUSH bg=CreateSolidBrush(RGB(233,237,243));FillRect(ps.hdc,&r,bg);DeleteObject(bg);}
-                else paintSoftwarePreview(ps.hdc);
-                paintEnd.finish();return 0;
-            }
-            if(realtimePreview.needsBackgroundSetup(hwnd)){
-                realtimePreview.clear();requestPreviewSetup(hwnd);
-                RECT r;GetClientRect(hwnd,&r);HBRUSH bg=CreateSolidBrush(RGB(233,237,243));FillRect(ps.hdc,&r,bg);DeleteObject(bg);
-                paintEnd.finish();return 0;}
-            RectF ir=imageRect(),v=viewport();
-            previewBudgetFallback=!realtimePreview.hardware();
-            if(!realtimePreview.permitFrame()){
-                previewBudgetFallback=true;paintSoftwarePreview(ps.hdc);
-                SetTimer(window,PREVIEW_RETRY_TIMER,100,nullptr);paintEnd.finish();return 0;}
+            auto now=GetTickCount64();
             auto image=[](Pixels* p){return p?Realtime::ImageView{p->w,p->h,p->data.data(),p->serial}:Realtime::ImageView{};};
-            bool ok=realtimePreview.render(hwnd,dpi,image(activePreviewSource()),image(activePreviewOutput()),
-                {ir.X-v.X,ir.Y-v.Y,ir.Width,ir.Height},mode==ORIGINAL?1:mode==RESULT?2:0,split);
-            if(!ok){
-                if(realtimePreview.wasDeferred())SetTimer(window,PREVIEW_RETRY_TIMER,100,nullptr);
-                else {realtimePreview.clearImages();requestPreviewSetup(hwnd);}
-                paintSoftwarePreview(ps.hdc);
+            const auto src=image(activePreviewSource()),dst=image(activePreviewOutput());
+            const int display=mode==ORIGINAL?1:mode==RESULT?2:0;
+            if(realtimePreview.ready()&&(!realtimePreview.matchesSurface(hwnd,dpi)||(!draggingPan&&!draggingSplit&&!smoothZoom.active&&realtimePreview.needsBackgroundSetup(hwnd,src,dst)))){
+                realtimePreview.clear();recovery.reset();
             }
-            if(realtimePreview.retryHardware())SetTimer(window,PREVIEW_RETRY_TIMER,1000,nullptr);
+            if(!realtimePreview.ready()){
+                previewBudgetFallback=false;
+                if(previewSetupFailed&&setupFailures<3&&now>=setupRetryAt)previewSetupFailed=false;
+                if(!previewSetupBusy&&now>=setupRetryAt)requestPreviewSetup(hwnd);
+                if(!previewSetupBusy&&setupFailures<3)retryPreview(1000);
+                paintSoftwarePreview(ps.hdc);return 0;
+            }
+            bool same=realtimePreview.canHold(src,dst,display);
+            if(now<recovery.retryAt){
+                retryPreview((UINT)(recovery.retryAt-now));
+                if(same&&now<recovery.graceEnd){++previewStats.held;return 0;}
+                paintSoftwarePreview(ps.hdc);return 0;
+            }
+            RectF ir=imageRect(),v=viewport();
+            previewBudgetFallback=false;
+            bool ok=realtimePreview.render(hwnd,dpi,src,dst,{ir.X-v.X,ir.Y-v.Y,ir.Width,ir.Height},display,split);
+            previewStats.observe(realtimePreview,false,ok);
+            if(!ok){
+                auto decision=realtimePreview.diagnostics().decision;
+                if(decision.reason==Realtime::Reason::Limited){
+                    ++previewStats.limited;
+                    if(!smoothZoom.active)retryPreview(decision.interval);
+                    return 0;
+                }
+                if(realtimePreview.wasDeferred()){
+                    ++previewStats.denied;
+                    const bool hold=recovery.wait(decision,now,same);
+                    retryPreview((UINT)(recovery.retryAt-now));
+                    if(hold){++previewStats.held;return 0;}
+                    previewBudgetFallback=true;
+                    if(!realtimePreview.matchesImages(src,dst)||decision.reason==Realtime::Reason::Capacity)
+                        realtimePreview.clearImages();
+                }else{
+                    ++previewStats.failures;setupRetryAt=now+1000;setupFailures=std::min(3u,setupFailures+1);
+                    previewSetupFailed=setupFailures>=3;
+                    if(!previewSetupFailed)retryPreview(1000);
+                }
+                paintSoftwarePreview(ps.hdc);
+            }else{
+                
+                setupFailures=0;recovery.reset();softwareFrame.clear();
+                if(realtimePreview.retryHardware())retryPreview(1000);
+            }
             paintEnd.finish();return 0;
         }
         case WM_LBUTTONDOWN:case WM_LBUTTONUP:case WM_LBUTTONDBLCLK:case WM_MOUSEMOVE:{
@@ -1126,7 +1248,7 @@ void clearCurrentImage() {
     if(busy||!source)return;
     stopSmoothZoom();draggingPan=draggingSplit=false;
     if(GetCapture()==window||GetCapture()==previewWindow)ReleaseCapture();
-    source.reset();output.reset();completed.reset();realtimePreview.clearImages();
+    source.reset();output.reset();completed.reset();realtimePreview.clearImages();softwareFrame.clear();
     sourcePath.clear();sourceName.clear();lastSaved.clear();progress=0;remainingMs=0;
     mode=OVERLAY;zoom=1;status=L"已删除当前图片 · 可重新选择或拖入图片";
     resetView();updateButtons();
@@ -1261,10 +1383,13 @@ void finishBatch(bool cancelled) {
     status=std::wstring(cancelled?L"批处理已中断 · ":L"批处理完成 · ")+
            batchResultSummaryText(stats)+(details.empty()?L"":L"（"+details+L"）")+L" · 实际耗时 "+elapsed+L" 秒";
     if(batchEngine.logFailed())status+=L" · 日志写入异常，请检查故障摘要";
+    if(batchEngine.restartBlocked())status=L"资源回收异常，已禁止继续处理。请导出成功项后重启程序。";
+    else if(batchEngine.cleanupFailed())status+=L" · 临时文件清理不完整，请查看日志";
     if(!cancelled)batchOverallProgress=100;
     updateButtons();
 }
 void runBatchTask() {
+    if(batchEngine.restartBlocked())return;
     if(batchLocked()||batchPreviewMode)return;
     size_t count=selectedBatchCount();if(!count){alert(L"请先导入并勾选需要处理的图片。");return;}
     for(const auto& item:batchItems)if(item.selected&&uint64_t(item.w)*item.h*scale*scale>MAX_PIXELS){alert(L"图片 "+item.name+L" 在当前倍率下输出超过6400万像素。");return;}
@@ -1315,7 +1440,7 @@ void pollBatchEvents() {
     }
     bool changed=false,progressChanged=false;
     if(batchEngine.emergencyFault()&&batchPhase!=Batch::Phase::Stopped&&batchPhase!=Batch::Phase::Cancelling){batchPhase=Batch::Phase::ErrorAwaitCancel;status=L"后台异常，已停止派发；请取消并查看故障日志";changed=true;}
-    if(batchPreviewLoader.failed()){status=L"预览准备失败；有效PNG缓存保留，可稍后重试";changed=true;}
+    if(batchPreviewLoader.failed()){requestedPreview=SIZE_MAX;status=L"预览准备失败；有效PNG缓存保留，可稍后重试";changed=true;}
     static ULONGLONG nextCacheCleanup=0;
     if(!retiredCaches.empty()&&GetTickCount64()>=nextCacheCleanup){
         nextCacheCleanup=GetTickCount64()+1000;
@@ -1324,7 +1449,7 @@ void pollBatchEvents() {
     for(auto& event:batchEngine.drain()){
         if(event.batch!=batchGeneration)continue;
         if(event.kind==Batch::Event::Kind::Fault){if(batchPhase!=Batch::Phase::Cancelling){batchPhase=Batch::Phase::ErrorAwaitCancel;status=L"处理失败，请取消处理后查看日志："+event.error;stopSmoothZoom();draggingPan=draggingSplit=false;if(GetCapture()==window||GetCapture()==previewWindow)ReleaseCapture();}changed=true;continue;}
-        if(event.kind==Batch::Event::Kind::Stopped){batchStopPending=true;batchStopCancelled=event.cancelled;continue;}
+
         if(event.index>=batchItems.size())continue;
         auto& item=batchItems[event.index];
         if(item.taskId!=event.task)continue;
@@ -1334,8 +1459,8 @@ void pollBatchEvents() {
         if(event.stage==BatchItemState::Completed){item.cache=event.path;item.progress=100;item.resultW=item.w*batchScale;item.resultH=item.h*batchScale;}
         changed=true;
     }
-    if(batchEngine.takeStopped(batchStopCancelled))batchStopPending=true;
-    if(batchStopPending&&batchEngine.done()&&!batchEngine.cleanupPending()){batchEngine.join();batchStopPending=false;finishBatch(batchStopCancelled);changed=false;}
+    bool batchStopCancelled=false;
+    if(batchEngine.takeStopped(batchStopCancelled)){batchEngine.join();finishBatch(batchStopCancelled);changed=false;}
     unsigned progressSum=0;batchCurrent=batchItems.size();
     for(size_t i=0;i<batchItems.size();++i)if(batchItems[i].selected){const auto& item=batchItems[i];
         if(Batch::terminal(item.state)){progressSum+=100;}
@@ -1343,6 +1468,7 @@ void pollBatchEvents() {
     batchOverallProgress=(int)(progressSum/std::max<size_t>(1,batchTotalSelected));
     if(auto preview=batchPreviewLoader.drain()){
         const auto& request=preview->request;
+        if(request.generation==previewGeneration)requestedPreview=SIZE_MAX;
         if(request.batch==batchGeneration&&request.generation==previewGeneration&&page==Page::Batch&&request.index<batchItems.size()&&batchItemPreviewable(request.index)&&batchItems[request.index].cache==request.png&&batchItems[request.index].path==request.source&&batchPhase!=Batch::Phase::ErrorAwaitCancel){
             if(!preview->error.empty())status=L"预览加载失败："+preview->error;
             else try {
@@ -1369,7 +1495,7 @@ void pollBatchEvents() {
         changed=true;
     }
     if(changed)updateButtons();
-    else if(progressChanged&&batchPhase!=Batch::Phase::Stopped)repaintBatchProgress();
+    else if(progressChanged&&batchPhase!=Batch::Phase::Stopped)repaintProgress();
 }
 // 每次任务创建独立临时目录；路径作为独立引用参数传入，不经过 cmd.exe。
 void processTask() {
@@ -1384,13 +1510,16 @@ void processTask() {
          if(!file||fwrite(&header,sizeof(header),1,file.get())!=1||fwrite(source->data.data(),1,source->data.size(),file.get())!=source->data.size()||fflush(file.get()))throw std::runtime_error("Input image cache write failed");}
         if(WaitForSingleObject(cancelEvent,0)==WAIT_OBJECT_0)throw std::runtime_error("CANCELLED");
         job=Batch::cleanupJob();worker.start(directory+L"\\realcugan-worker.exe",{inPath,outPath,directory+L"\\models",number(resultScale),number(resultNoise),number(resultThreads)},job.get());
+        bool syncGapSeen=false;
         auto drain=[&]{for(const auto& line:worker.lines()){
+            if(Batch::syncGapNotice(line))syncGapSeen=true;
             if(log.size()+line.size()>65536){log.erase(0,std::min(log.size(),line.size()));}
             log+=line+"\n";int percent=0;long remaining=0;
             if(sscanf(line.c_str(),"PROGRESS %d %ld",&percent,&remaining)==2)PostMessageW(window,WM_PROGRESS,std::clamp(percent,0,100),std::max(0L,remaining));}};
         for(;;){if(WaitForSingleObject(cancelEvent,0)==WAIT_OBJECT_0){if(!TerminateJobObject(job.get(),1))Batch::emergency("single-image cancel termination failed",GetLastError());worker.stop();throw std::runtime_error("CANCELLED");}
             drain();if(worker.exited())break;Sleep(25);}
         drain();DWORD code=worker.exitCode();worker.stop();if(code)throw std::runtime_error("CPU worker failed; see exit-code diagnostics");
+        if(!syncGapSeen)throw std::runtime_error("处理引擎版本不匹配，请完整解压新版程序和两个 worker。");
         auto image=Batch::readPixels(outPath,source->w*resultScale,source->h*resultScale);
         result->pixels=std::make_unique<Pixels>();result->pixels->w=image.w;result->pixels->h=image.h;result->pixels->data=std::move(image.data);result->pixels->memory=result->memory;
         result->memory->shrink(result->pixels->data.size()+16*Batch::MiB,result->pixels->data.size());
@@ -1408,7 +1537,7 @@ void runTask() {
     if(uint64_t(source->w)*source->h*scale*scale>MAX_PIXELS) {singleWorkMemory.reset();
         alert(L"输出将超过 6400 万像素限制。请选择较低倍率或先缩小原图。");return;
     }
-    try{uint64_t need=Batch::imageBytes(source->w,source->h,24+uint64_t(scale)*scale*16)+384*Batch::MiB;singleWorkMemory=std::make_shared<Batch::MemoryLease>(appBudget,need);}
+    try{uint64_t need=Batch::imageBytes(source->w,source->h,24+uint64_t(scale)*scale*16)+Batch::hostWorkspace(source->w,source->h,scale,false);singleWorkMemory=std::make_shared<Batch::MemoryLease>(appBudget,need);}
     catch(...){alert(L"当前共享内存准入不足，暂不能开始处理。");return;}
     if(GetFileAttributesW((directory+L"\\realcugan-worker.exe").c_str())==INVALID_FILE_ATTRIBUTES) {
         singleWorkMemory.reset();alert(L"找不到处理引擎。请完整解压整个压缩包，不要只移动 RealCUGAN.exe。");return;
@@ -1422,6 +1551,11 @@ void runTask() {
     try{task=std::thread([]()noexcept{try{processTask();}catch(...){Batch::emergency("single-image outer exception");singleEmergency=true;}taskDone.store(true,std::memory_order_release);PostMessageW(window,WM_FINISHED,0,0);});}catch(...){taskDone=true;singleWorkMemory.reset();busy=false;KillTimer(window,1);status=L"无法创建处理任务";updateButtons();alert(status);}
 }
 void cancelTask() {if(busy){SetEvent(cancelEvent);status=L"正在取消处理…";repaint();}}
+Batch::OutputPlan outputPlan(const std::wstring& folder){
+    std::vector<std::wstring> inputs{sourcePath};
+    for(const auto& item:batchItems)inputs.push_back(item.path);
+    return Batch::OutputPlan(folder,Batch::executableDirectory()+L"\\caches",inputs);
+}
 void saveOutput() {
     if(busy||!output)return;
     // 默认只使用原图文件名；保存对话框允许手动改名和选择目标文件夹。
@@ -1444,6 +1578,9 @@ void saveOutput() {
         std::wstring destination=file.data();
         std::wstring savedStatus=L"已保存："+destination;
         const auto folder=std::filesystem::path(destination).parent_path().wstring();
+        auto plan=outputPlan(folder);
+        plan.add(std::filesystem::path(destination).filename().wstring());
+        if(plan.protectedCount){alert(L"不能覆盖原图，请选择其他名称。");return;}
         const auto part=folder+L"\\.RCG-save-"+token+L".tmp";
         Batch::DiskLease disk;
         if(!disk.acquire(folder,output->data.size()*2+32*Batch::MiB,{part}))throw std::runtime_error("Save disk admission unavailable");
@@ -1454,8 +1591,9 @@ void saveOutput() {
         if(output->bitmap->Save(part.c_str(),&encoder,nullptr)!=Ok)throw std::runtime_error("PNG save failed");
         {Batch::Handle saved(CreateFileW(part.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
          if(!saved||!FlushFileBuffers(saved.get()))throw std::runtime_error("PNG save flush failed");}
-        if(!MoveFileExW(part.c_str(),destination.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("PNG save commit failed");
+        if(!plan.commit(0,part))throw std::runtime_error("PNG save commit failed");
         temporary.committed();lastSaved=std::move(destination);status=std::move(savedStatus);repaint();
+    }catch(const Batch::OutputBlocked& error){alert(error.message);
     }catch(const std::exception& error){Batch::emergency(error.what());alert(L"保存失败，请检查可用内存、目标文件夹权限和磁盘空间。处理结果仍保留，可重新保存。");}
      catch(...){Batch::emergency("PNG save exception");alert(L"保存失败，处理结果仍保留，请查看 logs 后重试。");}
 }
@@ -1506,7 +1644,7 @@ std::wstring hardwareSummary(){
     for(auto& gpu:hardware.gpus)report+=L"\r\n• "+gpu;
     if(!hardware.otherDisplays.empty())report+=L"\r\n其他显示设备（虚拟或类型待确认，不计入上方数量）：";
     for(auto& device:hardware.otherDisplays)report+=L"\r\n• "+device;
-    report+=L"\r\n\r\n预览当前后端："+std::wstring(previewBudgetFallback?L"软件预览（资源预算）":previewSetupBusy?L"初始化中（临时软件预览）":previewSetupFailed?L"软件预览（Direct2D 不可用）":realtimePreview.backend())+L"\r\n单图超分：原CPU路径；批处理设备独立选择";
+    report+=L"\r\n\r\n预览当前后端："+std::wstring(previewBudgetFallback?L"软件预览（等待恢复）":previewSetupBusy?L"初始化中（临时软件预览）":previewSetupFailed?L"软件预览（Direct2D 不可用）":realtimePreview.backend())+L"\r\n预览适配器："+(realtimePreview.adapterName().empty()?std::wstring(L"尚未选择"):realtimePreview.adapterName())+L"\r\n单图超分：原CPU路径；批处理设备独立选择";
     report+=L"\r\nVulkan推理设备："+number((int)computeDevices.size())+L" 个";
     for(const auto& device:computeDevices)report+=L"\r\n• "+device.name+L" · "+number((int)(device.capacity/Batch::MiB))+L" MB";
     if(computeDevices.empty())report+=L"（未检测到可映射的推理GPU，或GPU worker不可用）";
@@ -1609,7 +1747,7 @@ void showHardware(){
     if(!hardware.displaysScanned)startHardwareScan();
     MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
     if(GlobalMemoryStatusEx(&memory)){hardware.memory=memory.ullTotalPhys;hardware.freeMemory=memory.ullAvailPhys;}
-    if(previewWindow)UpdateWindow(previewWindow);
+    if(previewWindow&&imageViewVisible())UpdateWindow(previewWindow);
     HardwareDialog ctx;RECT parent;GetWindowRect(window,&parent);RECT rect{0,0,(LONG)(480*dpi),(LONG)(566*dpi)};
     adjustFrame(rect,WS_CAPTION|WS_SYSMENU|WS_POPUP,WS_EX_DLGMODALFRAME,nativeWindowDpi(window));
     HWND dialog=CreateWindowExW(WS_EX_DLGMODALFRAME,L"RealCUGANHardware",L"硬件与批处理计算设置",WS_CAPTION|WS_SYSMENU|WS_POPUP,
@@ -1639,17 +1777,22 @@ void showSettingsMenu(){
 void leaveBatchPreview() {
     if(!batchPreviewMode)return;
     stopSmoothZoom();batchPreviewMode=false;batchPreviewLoader.invalidate();previewGeneration=0;releaseBatchPreviewBuffers();
-    if(previewWindow)ShowWindow(previewWindow,SW_HIDE);
+    softwareFrame.clear();if(previewWindow)ShowWindow(previewWindow,SW_HIDE);
     status=L"已返回批处理列表 · 按卡片顺序处理勾选图片";
     resetView();updateButtons();
 }
 void enterBatchPreview() {
-    if(!batchResultsReady())return;
+    if(!hasSuccessfulBatchResults())return;
     size_t first=firstBatchPreviewable();if(first<batchItems.size())loadBatchPreviewSource(first);
 }
 void switchBatchPreview(int direction) {
     if(!batchPreviewMode||batchItems.empty())return;
-    size_t next=adjacentBatchPreviewable(batchPreviewIndex,direction);if(next!=batchPreviewIndex)loadBatchPreviewSource(next);
+    const size_t current=requestedPreview<batchItems.size()?requestedPreview:batchPreviewIndex;
+    const size_t next=adjacentBatchPreviewable(current,direction);
+    if(next==current)return;
+    if(next==batchPreviewIndex){batchPreviewLoader.invalidate();previewGeneration=0;requestedPreview=SIZE_MAX;
+        status=L"正在预览 "+batchItems[next].name;repaint();return;}
+    loadBatchPreviewSource(next);
 }
 void exportBatchResults() {
     if(batchLocked())return;
@@ -1666,7 +1809,27 @@ void exportBatchResults() {
         std::wstring message=L"导出文件夹已失效，可能已被重命名、移动或删除。请重新选择文件夹后再导出。\n系统错误码："+std::to_wstring(folderError)+L"\n\n成功 PNG 缓存保留。";
         ModalGuard modal;alert(message);return;
     }
-    try {batchExporter.start(std::move(successful),folder,number((int)GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));batchExportBusy=true;status=L"正在复制完成项PNG缓存…";updateButtons();}
+    try {
+        auto plan=outputPlan(folder);
+        for(size_t i=0;i<successful.size();++i)plan.add(L"RC批处理"+std::to_wstring(i+1)+L".png");
+        if(plan.conflicts){
+            ModalGuard modal;
+            auto question=L"发现 "+std::to_wstring(plan.conflicts)+L" 个同名文件。\n";
+            if(plan.protectedCount){
+                question+=L"其中包含原图，禁止覆盖。是否自动重命名所有冲突项？";
+                if(MessageBoxW(window,question.c_str(),L"保护原图",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES)return;
+                plan.renameConflicts();
+            }else{
+                question+=L"是：覆盖这些文件\n否：自动重命名\n取消：停止导出";
+                int answer=MessageBoxW(window,question.c_str(),L"批量导出",MB_YESNOCANCEL|MB_DEFBUTTON2|MB_ICONWARNING);
+                if(answer==IDNO)plan.renameConflicts();
+                else if(answer!=IDYES)return;
+            }
+        }
+        if(generation!=batchGeneration||!canExecute(BATCH_EXPORT))return;
+        batchExporter.start(std::move(successful),folder,number((int)GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()),std::move(plan));
+        batchExportBusy=true;status=L"正在复制完成项PNG缓存…";updateButtons();
+    }catch(const Batch::OutputBlocked& error){alert(error.message);}
     catch(...){alert(L"无法启动后台导出；PNG缓存已保留。");}
 }
 bool canExecute(int id){
@@ -1676,10 +1839,10 @@ bool canExecute(int id){
     if(page==Page::Batch&&(id==OPEN||id==RUN||id==SAVE||id==CANCEL||id==CLEAR_IMAGE))return false;
     if(page==Page::Single&&id>=BATCH_RUN&&id<=BATCH_BACK)return false;
     switch(id){
-        case OPEN:return !busy&&!batchLocked();case RUN:return source&&!busy&&!batchLocked();case SAVE:return output&&!busy&&!batchLocked();
+        case OPEN:return !busy&&!batchLocked();case RUN:return !batchEngine.restartBlocked()&&source&&!busy&&!batchLocked();case SAVE:return output&&!busy&&!batchLocked();
         case CANCEL:return busy;case CLEAR_IMAGE:return source&&!busy&&!batchLocked();
         case PAGE_SWITCH:return !busy&&!batchLocked();case HARDWARE:return !batchLocked();case SETTINGS:case ABOUT:return true;
-        case BATCH_RUN:return !busy&&!batchLocked()&&!batchPreviewMode&&selectedBatchCount()>0;
+        case BATCH_RUN:return !batchEngine.restartBlocked()&&!busy&&!batchLocked()&&!batchPreviewMode&&selectedBatchCount()>0;
         case BATCH_EXPORT:return !busy&&!batchLocked()&&hasSuccessfulBatchResults();
         case BATCH_CANCEL:return batchExportBusy||(batchPhase!=Batch::Phase::Stopped&&batchPhase!=Batch::Phase::Cancelling);
         case BATCH_CLEAR:return !busy&&!batchLocked()&&!batchPreviewMode&&!batchItems.empty();
@@ -1707,8 +1870,17 @@ void command(int id) {
         case SETTINGS:showSettingsMenu();return;
         case PAGE_SWITCH:
             if(busy||batchLocked())return;
-            if(batchPreviewMode){stopSmoothZoom();batchPreviewMode=false;resetView();}
-            page=page==Page::Single?Page::Batch:Page::Single;
+            stopSmoothZoom();wheelRemainder=0;draggingPan=draggingSplit=false;
+            if(GetCapture()==window)ReleaseCapture();
+            if(batchPreviewMode){batchPreviewMode=false;resetView();}
+            if(page==Page::Single){
+                singleView={fitView,zoom,panX,panY,split,mode};
+                page=Page::Batch;
+            }else{
+                page=Page::Single;fitView=singleView.fit;zoom=singleView.ratio;
+                panX=singleView.x;panY=singleView.y;split=singleView.divider;mode=singleView.comparison;
+            }
+            recovery.reset();softwareFrame.clear();
             releaseBatchPreviewBuffers();batchPreviewLoader.invalidate();previewGeneration=0;
             if(previewWindow)ShowWindow(previewWindow,page==Page::Single?SW_SHOW:SW_HIDE);
             status=page==Page::Batch?L"已进入批处理界面 · 按卡片顺序处理勾选图片":L"已返回单独处理界面";
@@ -1922,11 +2094,13 @@ LRESULT wndProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             break;
         case WM_ENTERSIZEMOVE:
             if(batchDrag.pending||batchDrag.active)finishBatchDrag(false);
-            inSizeMove=true;resizingWindow=false;stopSmoothZoom();KillTimer(hwnd,PREVIEW_RETRY_TIMER);return 0;
+            inSizeMove=true;resizingWindow=false;stopSmoothZoom();KillTimer(hwnd,PREVIEW_RETRY_TIMER);previewRetryDue=0;return 0;
         case WM_SIZING:
             if(!resizingWindow){resizingWindow=true;deferPreviewResize();invalidateSuspendedPreview();}
             return TRUE;
+        case WM_DISPLAYCHANGE:refreshFrameInterval();setupFailures=0;recovery.reset();setupRetryAt=0;previewSetupFailed=false;repaintPreview();break;
         case WM_EXITSIZEMOVE:
+            refreshFrameInterval();
             inSizeMove=false;
             if(resizingWindow){resizingWindow=false;deferPreviewResize();invalidateSuspendedPreview();}
             if(batchRefreshDeferred){batchRefreshDeferred=false;batchNotification.notify();}
@@ -2011,7 +2185,7 @@ LRESULT wndProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                 draggingSplit=previewOutput&&mode==OVERLAY&&Preview::hitDivider(
                     x,y,divider,v.Y,v.Height);
                 draggingPan=!lockLeft&&!draggingSplit&&inside(imageRect(),x,y);
-                if(draggingPan)stopSmoothZoom();
+                if(draggingPan||draggingSplit)stopSmoothZoom();
                 // 按下分界条时保留抓取偏移，不让分界线突然跳到鼠标位置。
                 if(draggingSplit)splitGrabOffset=x-divider;
                 if(draggingPan||draggingSplit)SetCapture(hwnd);
@@ -2025,11 +2199,11 @@ LRESULT wndProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                 }
                 return 0;
             }
-            if(page!=Page::Single&&page!=Page::Batch)return 0;
+            
             float x=GET_X_LPARAM(lp)/dpi,y=GET_Y_LPARAM(lp)/dpi;
-            if(draggingSplit){auto v=viewport();split=std::clamp((x-splitGrabOffset-v.X)/v.Width,0.f,1.f);repaintPreview();}
-            if(draggingPan){stopSmoothZoom();panX+=x-mouseX;panY+=y-mouseY;viewChanged();}
-            if((draggingPan||draggingSplit)&&previewWindow)UpdateWindow(previewWindow);
+            if(draggingSplit){auto v=viewport();split=std::clamp((x-splitGrabOffset-v.X)/v.Width,0.f,1.f);}
+            if(draggingPan){panX+=x-mouseX;panY+=y-mouseY;}
+            if(draggingPan||draggingSplit){interactionDirty=true;armZoomFrame();}
             mouseX=x;mouseY=y;return 0;
         }
         case WM_LBUTTONUP:
@@ -2055,7 +2229,7 @@ LRESULT wndProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             if(!previewDisplaySuspended()&&(page==Page::Single||batchPreviewMode)&&!lockLeft&&activePreviewSource())resetView();
             return 0;
         case WM_MOUSEWHEEL: {
-            if(closing||previewDisplaySuspended())return 0;
+            if(closing||inSizeMove||modalDepth||draggingPan||draggingSplit||previewDisplaySuspended())return 0;
             if(batchPhase==Batch::Phase::ErrorAwaitCancel)return 0;
             if(page==Page::Batch&&!batchPreviewMode)return 0;
             if(page!=Page::Single&&page!=Page::Batch)return 0;
@@ -2069,13 +2243,15 @@ LRESULT wndProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             wheelRemainder+=GET_WHEEL_DELTA_WPARAM(wp);
             int steps=wheelRemainder/WHEEL_DELTA;wheelRemainder%=WHEEL_DELTA;
             if(!steps)return 0;
+            ++previewStats.wheel;
             float old=ir.Width/iw;
             // 保留正在运动的速度与目标倍率，追加滚轮输入不重置运动。
             if(!smoothZoom.active){smoothZoom.reset(old*dpi);zoomClock=now;}
             zoomAnchorX=x;zoomAnchorY=y;zoomFractionX=(x-ir.X)/ir.Width;zoomFractionY=(y-ir.Y)/ir.Height;
             smoothZoom.wheel(steps);zoom=old;fitView=false;
-            repaintPreview();if(previewWindow)UpdateWindow(previewWindow);
-            if(!frameArmed){nextFrameTime=now;armZoomFrame();}
+            interactionDirty=true;
+            if(!frameArmed&&nextFrameTime<now)nextFrameTime=now+std::min(frameInterval,0.004);
+            armZoomFrame();
             return 0;
         }
         case WM_SETCURSOR: {
@@ -2105,7 +2281,7 @@ LRESULT wndProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         case WM_REFRESH_PERMISSIONS:updateButtons();return 0;
         case WM_BATCH_READY:batchNotification.acknowledge();pollBatchEvents();return 0;
         case WM_TIMER:
-            if(wp==PREVIEW_RETRY_TIMER){KillTimer(hwnd,PREVIEW_RETRY_TIMER);if(!closing&&!previewDisplaySuspended()&&imageViewVisible())repaintPreview();return 0;}
+            if(wp==PREVIEW_RETRY_TIMER){KillTimer(hwnd,PREVIEW_RETRY_TIMER);previewRetryDue=0;if(!closing&&!previewDisplaySuspended()&&imageViewVisible())repaintPreview();return 0;}
             if(wp==PREVIEW_RESIZE_TIMER){
                 KillTimer(hwnd,PREVIEW_RESIZE_TIMER);
                 if(!previewResizePending||closing||resizingWindow||IsIconic(hwnd))return 0;
@@ -2145,7 +2321,7 @@ LRESULT wndProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             if(wp==BATCH_HOLD_TIMER){activateBatchDrag();return 0;}
             if(wp==BATCH_REFLOW_TIMER){animateBatchReflow();return 0;}
             if(wp==1&&!inSizeMove&&busy)repaintProgress();
-            if(wp==1&&!inSizeMove&&batchLocked())repaintBatchProgress();
+            if(wp==1&&!inSizeMove&&batchLocked())repaintProgress();
             return 0;
         case WM_HARDWARE_READY:
             if(!hardwareScanBusy||!hardwareDone.load(std::memory_order_acquire))return 0;
@@ -2155,6 +2331,7 @@ LRESULT wndProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             if(hardwarePending){hardware=std::move(*hardwarePending);hardwarePending.reset();requestedThreads=std::clamp(requestedThreads,0,hardware.available);}
             else hardware.gpuDetectionFailed=true;
             computeDevices=std::move(pendingComputeDevices);computeDiagnostics=std::move(pendingComputeDiagnostics);
+            if(!closing&&realtimePreview.ready()){realtimePreview.reconcile(computeDevices);previewStats.identity(realtimePreview);}
             if(hardwareDialog&&IsWindow(hardwareDialog))populateHardware(hardwareDialog,true);
             updateButtons();return 0;
         case WM_PREVIEW_READY:
@@ -2164,12 +2341,17 @@ LRESULT wndProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             joinPreviewSetup();previewSetupBusy=false;
             if(closing){preparedPreview.reset();return 0;}
             if(preparedPreview&&preparedPreview->matchesSurface(previewWindow,dpi)){
-                realtimePreview.adopt(*preparedPreview);preparedPreview.reset();previewSetupFailed=false;
+                realtimePreview.adopt(*preparedPreview);realtimePreview.reconcile(computeDevices);
+                previewStats.observe(realtimePreview,true,true);preparedPreview.reset();previewSetupFailed=false;
+                setupRetryAt=0;recovery.reset();
             }else {
                 RECT bounds{};GetClientRect(previewWindow,&bounds);
                 bool stale=preparedPreview||previewSetupWidth!=(UINT)std::max(1L,bounds.right)||previewSetupHeight!=(UINT)std::max(1L,bounds.bottom)||previewSetupDpi!=dpi;
-                preparedPreview.reset();previewSetupFailed=!stale&&!preparedPreviewDeferred.load();
-                if(!previewSetupFailed)SetTimer(window,PREVIEW_RETRY_TIMER,stale?120:1000,nullptr);
+                preparedPreview.reset();previewSetupFailed=!stale&&setupReason==Batch::PreviewReason::Device;
+                if(previewSetupFailed)++setupFailures;
+                if(previewStats.enabled)++previewStats.counts[(size_t)(stale?Batch::PreviewReason::Surface:setupReason)];
+                setupRetryAt=GetTickCount64()+(stale?120:1000);
+                if(setupFailures<3)retryPreview(stale?120:1000);
             }
             if(imageViewVisible())repaintPreview();
             if(hardwareDialog&&IsWindow(hardwareDialog))populateHardware(hardwareDialog,true);
@@ -2202,7 +2384,7 @@ LRESULT wndProcImpl(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             joinPreviewSetup();preparedPreview.reset();
             for(auto& surface:importSurfaces)surface.bitmap.reset();
             uiFonts.clear();measuredHeights.clear();measureBitmap.reset();batchCardCache.clear();batchCardCacheKeys.clear();
-            backBuffer.clear();for(auto& item:buttonBuffers)item.second->clear();buttonBuffers.clear();PostQuitMessage(0);return 0;
+            softwareFrame.clear();backBuffer.clear();for(auto& item:buttonBuffers)item.second->clear();buttonBuffers.clear();PostQuitMessage(0);return 0;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
@@ -2237,6 +2419,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,LPWSTR,int show) {
         if(attributes==INVALID_FILE_ATTRIBUTES||!(attributes&FILE_ATTRIBUTE_DIRECTORY))throw std::runtime_error("Settings path is not a directory");
         settingsPath=settingsDir+L"\\settings.ini";
         logsDir=Batch::runtimeDirectory(L"logs");Batch::setEmergencyDirectory(logsDir);
+        previewStats.enabled=GetFileAttributesW((directory+L"\\preview-debug.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
         hardware=Hardware::detectCpu();
     }catch(const std::exception& error){Batch::emergency(error.what());MessageBoxW(nullptr,L"初始化目录或硬件信息失败。请检查用户配置目录及程序目录的写入权限。",L"启动失败",MB_OK|MB_ICONERROR);GdiplusShutdown(gdiplusToken);return 1;}
      catch(...){Batch::emergency("Startup initialization exception");MessageBoxW(nullptr,L"程序初始化失败，请检查系统资源后重试。",L"启动失败",MB_OK|MB_ICONERROR);GdiplusShutdown(gdiplusToken);return 1;}
@@ -2274,9 +2457,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,LPWSTR,int show) {
     int argc=0;wchar_t** argv=CommandLineToArgvW(GetCommandLineW(),&argc);
     if(argc>1){try{loadImage(argv[1]);}catch(...){Batch::emergency("command-line image import failed");}}
     if(argv){LocalFree(argv);}
-    DEVMODEW display{};display.dmSize=sizeof(display);
-    if(EnumDisplaySettingsW(nullptr,ENUM_CURRENT_SETTINGS,&display)&&display.dmDisplayFrequency>=30)
-        frameInterval=1.0/std::clamp((double)display.dmDisplayFrequency,30.0,240.0);
+    refreshFrameInterval();
     // 优先使用高精度可等待计时器，旧系统支持普通可等待计时器回退。
     frameTimer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002,TIMER_ALL_ACCESS);
     if(!frameTimer)frameTimer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
@@ -2302,7 +2483,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,LPWSTR,int show) {
         }
         if(running&&frameTimer&&WaitForSingleObject(frameTimer,0)==WAIT_OBJECT_0)renderZoomFrame();
     }
-    stopSmoothZoom();if(frameTimer)CloseHandle(frameTimer);frameTimer=nullptr;
+    previewStats.save();stopSmoothZoom();if(frameTimer)CloseHandle(frameTimer);frameTimer=nullptr;
     if(task.joinable()){SetEvent(cancelEvent);task.join();}
     if(hardwareScan.joinable())hardwareScan.join();
     joinPreviewSetup();preparedPreview.reset();
@@ -2313,3 +2494,4 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,LPWSTR,int show) {
     if(!batchSession.clear())batchEngine.record("Session cache cleanup failed");
     uiMemory.reset();CloseHandle(cancelEvent);GdiplusShutdown(gdiplusToken);return 0;
 }
+

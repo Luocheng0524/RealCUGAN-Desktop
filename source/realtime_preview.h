@@ -17,9 +17,39 @@ struct ImageView {uint32_t w=0,h=0;const unsigned char* data=nullptr;uint64_t se
 struct Tile {ID2D1Bitmap* bitmap=nullptr;ID2D1BitmapBrush* brush=nullptr;uint32_t x=0,y=0,w=0,h=0,offsetX=0,offsetY=0;};
 struct ImageCache {
     uint64_t serial=0;uint32_t w=0,h=0;std::vector<Tile> tiles;
+    bool matches(ImageView image)const{
+        return image.data?image.serial&&serial==image.serial&&w==image.w&&h==image.h:serial==0&&tiles.empty();
+    }
     void clear(){for(auto& t:tiles){release(t.brush);release(t.bitmap);}tiles.clear();serial=0;w=h=0;}
 };
+using Reason=Batch::PreviewReason;
+struct Diagnostics {
+    Batch::PreviewDecision decision;
+    uint64_t dedicated=0,shared=0;
+    bool attempted=false,uploaded=false;
+    const char* identity="dxgi";
+};
+struct Recovery {
+    ULONGLONG retryAt=0,graceEnd=0;
+    unsigned errors=0;
+    void reset(){*this={};}
+    bool wait(Batch::PreviewDecision decision,ULONGLONG now,bool sameFrame){
+        if(decision.transient()&&sameFrame){
+            if(!graceEnd)graceEnd=now+180;
+            if(now<graceEnd){retryAt=std::min<ULONGLONG>(now+45,graceEnd);return true;}
+        }
+        if(decision.reason==Reason::Upload)errors=std::min(5u,errors+1);
+        retryAt=now+(decision.reason==Reason::Upload?(250u<<errors):decision.transient()?200u:1000u);
+        return false;
+    }
+};
 class Renderer {
+    Diagnostics info;
+    bool defer(Reason why){info.decision.reason=why;deferred=true;return false;}
+    bool denied(uint64_t bytes){
+        info.decision=gpuBudget->previewDecision(adapterDevice,bytes);
+        return defer(info.decision.reason==Reason::Ready?Reason::Capacity:info.decision.reason);
+    }
     ID2D1Factory* factory=nullptr;
     IDWriteFactory* writeFactory=nullptr;
     IDWriteTextFormat *labelFormat=nullptr,*dividerFormat=nullptr;
@@ -42,27 +72,47 @@ class Renderer {
     UINT canvasW=0,canvasH=0;
     float scaleDpi=1;
     bool accelerated=false;
+    ULONGLONG lastSubmission=0;
+    bool presented=false;int presentedMode=0;
     static D2D1_COLOR_F color(unsigned r,unsigned g,unsigned b,float a=1){return D2D1::ColorF(r/255.f,g/255.f,b/255.f,a);}
-    void deviceClear(){original.clear();result.clear();imageLease.reset();imageMemory.reset();release(clipLayer);release(roundedClip);release(checker);release(brush);release(target);release(swapchain);release(graphicsDevice);surfaceLease.reset();surfaceMemory.reset();canvasW=canvasH=0;accelerated=false;}
-    bool hardwareTarget(HWND hwnd,UINT w,UINT h){
+    void deviceClear(){clearImages();release(clipLayer);release(roundedClip);release(checker);release(brush);release(target);release(swapchain);release(graphicsDevice);surfaceLease.reset();surfaceMemory.reset();canvasW=canvasH=0;accelerated=false;}
+    bool hardwareTarget(HWND hwnd,UINT w,UINT h,const std::vector<Batch::Device>& devices){
         if(!gpuBudget||hardwareUnavailable)return false;
         IDXGIFactory1* dxgi=nullptr;IDXGIAdapter1* adapter=nullptr;
         struct Adapters {IDXGIFactory1*& factory;IDXGIAdapter1*& selected;~Adapters(){release(selected);release(factory);}} cleanup{dxgi,adapter};
         if(FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),reinterpret_cast<void**>(&dxgi))))return false;
         for(UINT i=0;;++i){IDXGIAdapter1* candidate=nullptr;if(dxgi->EnumAdapters1(i,&candidate)==DXGI_ERROR_NOT_FOUND)break;
             if(!candidate){break;}
-            DXGI_ADAPTER_DESC1 desc{};candidate->GetDesc1(&desc);
+            DXGI_ADAPTER_DESC1 desc{};if(FAILED(candidate->GetDesc1(&desc))){release(candidate);continue;}
             if(!(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)){adapter=candidate;break;}candidate->Release();}
         if(!adapter){release(dxgi);return false;}
-        DXGI_ADAPTER_DESC1 desc{};adapter->GetDesc1(&desc);
+        DXGI_ADAPTER_DESC1 desc{};if(FAILED(adapter->GetDesc1(&desc)))return false;
         adapterDevice.luid=desc.AdapterLuid;adapterDevice.luidValid=true;adapterDevice.vendor=desc.VendorId;
-        adapterDevice.unified=desc.DedicatedVideoMemory==0;
-        adapterDevice.capacity=adapterDevice.unified?desc.SharedSystemMemory:desc.DedicatedVideoMemory;adapterDevice.name=desc.Description;
+        info.dedicated=desc.DedicatedVideoMemory;info.shared=desc.SharedSystemMemory;
+        adapterDevice.unified=!info.dedicated;
+        for(const auto& d:devices)if(d.luidValid&&d.capacity&&d.vendor==desc.VendorId&&
+            d.luid.LowPart==desc.AdapterLuid.LowPart&&d.luid.HighPart==desc.AdapterLuid.HighPart){
+            adapterDevice=d;info.identity="vulkan_luid";break;
+        }
+        if(adapterDevice.index<0){
+            // Query architecture on this exact adapter before choosing the PDH counter.
+            // No swap chain, target or textures until the lease has been granted.
+            if(FAILED(D3D11CreateDevice(adapter,D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&graphicsDevice,nullptr,nullptr))){
+                hardwareUnavailable=true;return false;
+            }
+            D3D11_FEATURE_DATA_D3D11_OPTIONS2 features{};
+            if(SUCCEEDED(graphicsDevice->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2,&features,sizeof(features)))){
+                adapterDevice.unified=features.UnifiedMemoryArchitecture!=FALSE;info.identity="d3d11";
+            }
+            adapterDevice.capacity=adapterDevice.unified?info.shared:info.dedicated;
+        }
+        adapterDevice.name=desc.Description;
+        const auto bytes=uint64_t(w)*h*16+64*Batch::MiB;
         bool admitted=false;
-        try{gpuBudget->registerDevice(adapterDevice);admitted=surfaceLease.acquire(*gpuBudget,adapterDevice,uint64_t(w)*h*16+64*Batch::MiB,GetCurrentProcessId());}
+        try{gpuBudget->registerDevice(adapterDevice);admitted=surfaceLease.acquire(*gpuBudget,adapterDevice,bytes,GetCurrentProcessId());}
         catch(...){Batch::emergency("preview GPU admission unavailable");}
-        if(!admitted){release(adapter);release(dxgi);deferred=true;return false;}
-        HRESULT hr=D3D11CreateDevice(adapter,D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&graphicsDevice,nullptr,nullptr);
+        if(!admitted){release(graphicsDevice);return denied(bytes);}
+        HRESULT hr=graphicsDevice?S_OK:D3D11CreateDevice(adapter,D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&graphicsDevice,nullptr,nullptr);
         if(SUCCEEDED(hr)){
             DXGI_SWAP_CHAIN_DESC chain{};chain.BufferDesc.Width=w;chain.BufferDesc.Height=h;chain.BufferDesc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
             chain.SampleDesc.Count=1;chain.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;chain.BufferCount=1;chain.OutputWindow=hwnd;chain.Windowed=TRUE;chain.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;
@@ -84,7 +134,7 @@ class Renderer {
         auto* f=style==TextStyle::Divider?dividerFormat:labelFormat;f->SetTextAlignment(centered?DWRITE_TEXT_ALIGNMENT_CENTER:DWRITE_TEXT_ALIGNMENT_LEADING);
         brush->SetColor(c);target->DrawText(s,(UINT32)wcslen(s),f,D2D1::RectF(x,y,x+w,y+h),brush,D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
-    bool ensure(HWND hwnd,float dpi){
+    bool ensure(HWND hwnd,float dpi,const std::vector<Batch::Device>& devices={}){
         if(!factory&&FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED,&factory)))return false;
         if(writeFactory&&(!labelFormat||!dividerFormat)){release(labelFormat);release(dividerFormat);release(writeFactory);}
         if(!writeFactory){
@@ -94,14 +144,14 @@ class Renderer {
             labelFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);dividerFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
         RECT r;GetClientRect(hwnd,&r);UINT w=std::max(1L,r.right),h=std::max(1L,r.bottom);
-        if(target&&canvasW&&(w!=canvasW||h!=canvasH)){deferred=true;return false;}
+        if(target&&canvasW&&(w!=canvasW||h!=canvasH))return defer(Reason::Surface);
         if(!target){
-            if(memoryBudget&&!surfaceMemory.acquire(*memoryBudget,uint64_t(w)*h*20+64*Batch::MiB)){deferred=true;return false;}
+            if(memoryBudget&&!surfaceMemory.acquire(*memoryBudget,uint64_t(w)*h*20+64*Batch::MiB))return defer(Reason::Memory);
             auto props=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_HARDWARE,D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE),96,96);
             auto windowProps=D2D1::HwndRenderTargetProperties(hwnd,D2D1::SizeU(w,h),D2D1_PRESENT_OPTIONS_IMMEDIATELY);
             HRESULT created=E_FAIL;
-            if(hardwareTarget(hwnd,w,h))created=S_OK;
-            else {props.type=D2D1_RENDER_TARGET_TYPE_SOFTWARE;ID2D1HwndRenderTarget* software=nullptr;created=factory->CreateHwndRenderTarget(props,windowProps,&software);target=software;hardwareRetry=GetTickCount64()+1000;}
+            if(hardwareTarget(hwnd,w,h,devices))created=S_OK;
+            else {if(!deferred)info.decision.reason=Reason::Device;props.type=D2D1_RENDER_TARGET_TYPE_SOFTWARE;ID2D1HwndRenderTarget* software=nullptr;created=factory->CreateHwndRenderTarget(props,windowProps,&software);target=software;hardwareRetry=GetTickCount64()+1000;}
             if(FAILED(created)){deviceClear();return false;}
             if(FAILED(target->CreateSolidColorBrush(color(28,40,57),&brush))){deviceClear();return false;}
             unsigned char pixels[24*24*4];
@@ -121,8 +171,7 @@ class Renderer {
     }
     bool upload(ImageCache& cache,ImageView image){
         if(!image.data){cache.clear();return true;}
-        if(cache.serial==image.serial&&cache.w==image.w&&cache.h==image.h)return true;
-        cache.clear();
+        // Called only for a new, empty cache pair.
         UINT maximum=target->GetMaximumBitmapSize();if(maximum<3)return false;
         UINT edge=std::min(2046U,maximum-2);
         cache.tiles.reserve(size_t((image.w+edge-1)/edge)*((image.h+edge-1)/edge));
@@ -195,22 +244,42 @@ public:
         return canvasW==(UINT)std::max(1L,bounds.right)&&canvasH==(UINT)std::max(1L,bounds.bottom)&&scaleDpi==dpi;
     }
     void setBudget(Batch::AppBudget* memory,Batch::GpuBudget* gpu){memoryBudget=memory;gpuBudget=gpu;}
-    bool needsBackgroundSetup(HWND hwnd){
+    static uint64_t textureBytes(ImageView src,ImageView dst){return (uint64_t(src.w)*src.h+uint64_t(dst.w)*dst.h)*5+32*Batch::MiB;}
+    void reconcile(const std::vector<Batch::Device>& devices)noexcept{
+        if(!gpuBudget||!adapterDevice.luidValid)return;
+        for(const auto& d:devices)if(d.luidValid&&d.capacity&&d.vendor==adapterDevice.vendor&&
+            d.luid.LowPart==adapterDevice.luid.LowPart&&d.luid.HighPart==adapterDevice.luid.HighPart){
+            try{gpuBudget->registerDevice(d,true);adapterDevice=d;info.identity="vulkan_luid";}
+            catch(...){Batch::emergency("preview identity refresh failed");}
+            break;
+        }
+    }
+    bool needsBackgroundSetup(HWND hwnd,ImageView src,ImageView dst){
         RECT r{};GetClientRect(hwnd,&r);UINT w=std::max(1L,r.right),h=std::max(1L,r.bottom);
         if(target&&canvasW&&(w!=canvasW||h!=canvasH))return true;
         if(target&&!accelerated&&!hardwareUnavailable&&gpuBudget&&adapterDevice.luidValid&&GetTickCount64()>=hardwareRetry){
             hardwareRetry=GetTickCount64()+1000;
-            return gpuBudget->previewPermit(adapterDevice)&&gpuBudget->canReserve(adapterDevice,uint64_t(w)*h*16+64*Batch::MiB);}
+            // A hidden software preview may outlive the coordinator's idle node.
+            auto decision=gpuBudget->previewDecision(adapterDevice,uint64_t(w)*h*16+64*Batch::MiB+textureBytes(src,dst));
+            if(decision.reason==Reason::Missing){
+                try{gpuBudget->registerDevice(adapterDevice);}catch(...){Batch::emergency("preview monitor restart failed");}
+            }
+            return decision.reason==Reason::Ready&&!decision.interval;}
         return false;
     }
-    bool retryHardware()const{return !accelerated&&!hardwareUnavailable&&gpuBudget;}
+    bool retryHardware()const{return !accelerated&&!hardwareUnavailable&&gpuBudget&&adapterDevice.luidValid;}
     bool hardware()const{return accelerated;}
     bool wasDeferred()const{return deferred;}
-    bool permitFrame()const{return !accelerated||!gpuBudget||gpuBudget->previewPermit(adapterDevice);}
-    bool prepare(HWND hwnd,float dpi){return ensure(hwnd,dpi);}
+    bool matchesImages(ImageView a,ImageView b)const{return original.matches(a)&&result.matches(b);}
+    bool canHold(ImageView a,ImageView b,int mode)const{return presented&&presentedMode==mode&&matchesImages(a,b);}
+    void invalidatePresentation(){presented=false;}
+    const std::wstring& adapterName() const{return adapterDevice.name;}
+    const Diagnostics& diagnostics()const{return info;}
+    const Batch::Device& adapter()const{return adapterDevice;}
+    bool prepare(HWND hwnd,float dpi,const std::vector<Batch::Device>& devices){return ensure(hwnd,dpi,devices);}
     void adopt(Renderer& other) noexcept {
         using std::swap;
-        swap(factory,other.factory);swap(writeFactory,other.writeFactory);swap(labelFormat,other.labelFormat);swap(dividerFormat,other.dividerFormat);
+        swap(presented,other.presented);swap(presentedMode,other.presentedMode);swap(info,other.info);swap(lastSubmission,other.lastSubmission);swap(factory,other.factory);swap(writeFactory,other.writeFactory);swap(labelFormat,other.labelFormat);swap(dividerFormat,other.dividerFormat);
         swap(graphicsDevice,other.graphicsDevice);swap(swapchain,other.swapchain);swap(memoryBudget,other.memoryBudget);swap(gpuBudget,other.gpuBudget);
         swap(adapterDevice,other.adapterDevice);swap(surfaceMemory,other.surfaceMemory);swap(imageMemory,other.imageMemory);swap(surfaceLease,other.surfaceLease);swap(imageLease,other.imageLease);swap(hardwareRetry,other.hardwareRetry);swap(deferred,other.deferred);swap(hardwareUnavailable,other.hardwareUnavailable);
         swap(target,other.target);swap(brush,other.brush);swap(checker,other.checker);swap(roundedClip,other.roundedClip);swap(clipLayer,other.clipLayer);
@@ -218,38 +287,53 @@ public:
     }
     const wchar_t* backend() const{return !target?L"尚未初始化":accelerated?L"GPU 硬件加速（Direct2D）":L"CPU 软件渲染（硬件加速不可用）";}
     ~Renderer(){clear();}
-    void clearImages(){original.clear();result.clear();imageLease.reset();imageMemory.reset();}
+    void clearImages(){presented=false;original.clear();result.clear();imageLease.reset();imageMemory.reset();}
     void clear(){deviceClear();release(labelFormat);release(dividerFormat);release(writeFactory);release(factory);}
     bool render(HWND hwnd,float dpi,ImageView src,ImageView dst,Preview::Rect image,int mode,float split){
+        info.decision={};info.attempted=info.uploaded=false;
         deferred=false;
-        if(!ensure(hwnd,dpi))return false;
-        if(!permitFrame()){deferred=true;return false;}
+        if(!ensure(hwnd,dpi)){if(!deferred)deviceClear();return false;}
+        if(accelerated&&gpuBudget){
+            info.decision=gpuBudget->previewDecision(adapterDevice);
+            if(info.decision.reason!=Reason::Ready)return defer(info.decision.reason);
+            auto interval=info.decision.interval;
+            if(interval&&canHold(src,dst,mode)&&GetTickCount64()-lastSubmission<interval){
+                return defer(Reason::Limited);}
+        }
         Batch::GpuLease nextImages;
-        bool changed=original.serial!=src.serial||result.serial!=dst.serial||original.w!=src.w||result.w!=dst.w;
+        const bool changed=!matchesImages(src,dst);
         if(accelerated&&changed){
-            uint64_t bytes=(uint64_t(src.w)*src.h+uint64_t(dst.w)*dst.h)*5+32*Batch::MiB;
-            if(!nextImages.acquire(*gpuBudget,adapterDevice,bytes,GetCurrentProcessId())){deferred=true;return false;}}
+            uint64_t bytes=textureBytes(src,dst);
+            if(!nextImages.acquire(*gpuBudget,adapterDevice,bytes,GetCurrentProcessId()))return denied(bytes);}
         Batch::MemoryLease staging,nextMemory;
         if(changed&&memoryBudget){
-            if(!staging.acquire(*memoryBudget,20*Batch::MiB)||!nextMemory.acquire(*memoryBudget,(uint64_t(src.w)*src.h+uint64_t(dst.w)*dst.h)*8+32*Batch::MiB)){deferred=true;return false;}}
-        bool ok=false;
-        try{ok=upload(original,src)&&upload(result,dst);}catch(...){original.clear();result.clear();}
-        if(changed&&ok){imageMemory=std::move(nextMemory);if(accelerated){nextImages.commit();imageLease=std::move(nextImages);}}
+            if(!staging.acquire(*memoryBudget,20*Batch::MiB)||!nextMemory.acquire(*memoryBudget,(uint64_t(src.w)*src.h+uint64_t(dst.w)*dst.h)*8+32*Batch::MiB))return defer(Reason::Memory);}
+        if(changed){
+            // Nothing from a failed pair may escape with a released lease.
+            ImageCache a,b;
+            bool loaded=false;info.attempted=true;
+            try{loaded=upload(a,src)&&upload(b,dst);}catch(...){loaded=false;}
+            if(!loaded){a.clear();b.clear();return defer(Reason::Upload);}
+            info.uploaded=true;std::swap(original,a);std::swap(result,b);
+            a.clear();b.clear();
+            imageMemory=std::move(nextMemory);
+            if(accelerated){nextImages.commit();imageLease=std::move(nextImages);}
+        }
         target->BeginDraw();target->SetTransform(D2D1::Matrix3x2F::Scale(dpi,dpi));target->Clear(color(244,246,250));
         float w=canvasW/dpi,h=canvasH/dpi;
         target->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),roundedClip),clipLayer);
         box(0,0,w,h,color(233,237,243));
-        if(src.data&&ok){
+        if(src.data){
             target->FillRectangle(D2D1::RectF(image.x,image.y,image.x+image.w,image.y+image.h),checker);
             drawPreviewImages(original,result,image,mode,split,w,h);
             bool showResult=dst.data&&mode!=1;box(14,14,showResult?68:112,25,color(24,34,51,.86f),6);
             label(showResult?L"处理后":L"原图 · 原始像素",14,14,showResult?68:112,25,TextStyle::Label,color(255,255,255),true);
             if(dst.data&&mode==0){box(w-82,14,68,25,color(49,106,233,.86f),6);label(L"原图",w-82,14,68,25,TextStyle::Label,color(255,255,255),true);}
-        }else if(src.data)label(L"预览显存或内存不足，请尝试较小的图片；结果仍可保存。",24,h/2-20,w-48,40,TextStyle::Label,color(111,125,144),true);
+        }
         target->PopLayer();HRESULT hr=target->EndDraw();
-        if(hr==static_cast<HRESULT>(D2DERR_RECREATE_TARGET)){deviceClear();InvalidateRect(hwnd,nullptr,FALSE);return true;}
+        if(hr==static_cast<HRESULT>(D2DERR_RECREATE_TARGET)){deviceClear();return false;}
         if(SUCCEEDED(hr)&&swapchain)hr=swapchain->Present(0,0);
-        if(FAILED(hr)){deviceClear();return false;}return true;
+        if(FAILED(hr)){deviceClear();return false;}presented=true;presentedMode=mode;lastSubmission=GetTickCount64();return true;
     }
 };
 }

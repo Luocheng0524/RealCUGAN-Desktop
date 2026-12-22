@@ -1,5 +1,6 @@
 #pragma once
 #include "batch_pipeline.h"
+#include "output_guard.h"
 
 namespace Batch {
 struct PreviewRequest {
@@ -24,7 +25,8 @@ class PreviewLoader {
                 if(!result->memory.acquire(budget_,need))throw std::runtime_error("Preview memory budget unavailable; retry after running tasks finish");
                 auto stop=[&]{return cancelled(current.generation);};
                 result->source=decode(current.source,current.w,current.h,stop);result->memory.realize(result->source.data.size());
-                result->result=decode(current.png,current.resultW,current.resultH,stop);result->memory.realize(result->source.data.size()+result->result.data.size());
+                result->result=decode(current.png,current.resultW,current.resultH,stop);const auto live=result->source.data.size()+result->result.data.size();
+                result->memory.shrink(live+32*MiB,live);
             }catch(const std::bad_alloc&){failed_=true;emergency("preview allocation failed; valid PNG retained");notifyUi(notification_);continue;}
              catch(const std::exception& error){result->source={};result->result={};result->memory.reset();result->error=wide(error.what());}
              catch(...){failed_=true;emergency("preview decode exception; valid PNG retained");notifyUi(notification_);continue;}
@@ -88,10 +90,10 @@ class Exporter {
 public:
     explicit Exporter(AppBudget* budget=nullptr,UiNotification* notification=nullptr):budget_(budget),notification_(notification){}
     ~Exporter(){stop();}
-    void start(std::vector<std::wstring> paths,std::wstring folder,std::wstring token){
+    void start(std::vector<std::wstring> paths,std::wstring folder,std::wstring token,OutputPlan plan){
         if(thread_.joinable()){if(!done())throw std::runtime_error("Export is still active");thread_.join();}
         result_={};done_=false;cancel_=false;
-        try{thread_=std::thread([this,paths=std::move(paths),folder=std::move(folder),token=std::move(token)]()noexcept{
+        try{thread_=std::thread([this,paths=std::move(paths),folder=std::move(folder),token=std::move(token),plan=std::move(plan)]()noexcept{
             auto started=Clock::now();
             try{
                 auto destination=[&]{DWORD code=ERROR_SUCCESS;if(!exportDestinationAvailable(folder,code))throw ExportFailure{ExportFailureKind::Destination,code,"Export destination invalid or no longer available"};};
@@ -100,7 +102,7 @@ public:
                 std::vector<unsigned char> buffer(1024*1024);
                 for(size_t i=0;i<paths.size()&&!cancel_;++i){
                     destination();
-                    auto final=folder+L"\\RC批处理"+std::to_wstring(i+1)+L".png";
+                    // Only the preflighted target for this successful item may be committed.
                     const auto part=folder+L"\\.RCG-export-"+token+L"-"+std::to_wstring(i)+L".tmp";
                     ExportTemporaryOutput output;
                     WIN32_FILE_ATTRIBUTE_DATA data{};if(!GetFileAttributesExW(paths[i].c_str(),GetFileExInfoStandard,&data)){DWORD code=GetLastError();throw ExportFailure{ExportFailureKind::Cache,code,"Valid PNG cache is no longer readable"};}
@@ -124,7 +126,9 @@ public:
                          if(!FlushFileBuffers(output.get())){DWORD code=GetLastError();throw ExportFailure{ExportFailureKind::Validation,code,"Export flush validation failed"};}}}
                     if(cancel_){result_.cancelled=true;break;}
                     destination();
-                    if(!MoveFileExW(part.c_str(),final.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){DWORD code=GetLastError();destination();throw ExportFailure{ExportFailureKind::Commit,code,"Export commit failed"};}
+                    try{
+                        if(!plan.commit(i,part)){DWORD code=GetLastError();destination();throw ExportFailure{ExportFailureKind::Commit,code,"Export commit failed"};}
+                    }catch(const OutputBlocked&){throw ExportFailure{ExportFailureKind::Commit,0,"Export target changed or protected"};}
                     output.committed=true;++result_.exported;
                 }
             }catch(const ExportFailure& error){result_.failed=true;result_.failure=error.kind;result_.systemError=error.code;emergency(error.diagnostic,error.code);try{result_.error=wide(error.diagnostic);}catch(...){}}

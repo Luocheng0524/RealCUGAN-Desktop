@@ -130,9 +130,9 @@ struct Task {
     int progress=0;
 };
 struct Event {
-    enum class Kind { State, Progress, Fault, Stopped }kind=Kind::State;
+    enum class Kind { State, Progress, Fault }kind=Kind::State;
     uint64_t batch=0,task=0;size_t index=0;Stage stage=Stage::Pending;
-    int progress=0;std::wstring path,error;bool cancelled=false;
+    int progress=0;std::wstring path,error;
 };
 struct Config {
     uint64_t batch=0;std::wstring exe,models,cache,token,logs,hardware;
@@ -152,6 +152,7 @@ class Engine {
     Clock::time_point batchStart_{};uint64_t reserved_=0;
     size_t admitted_=0;std::map<std::thread::id,std::string> waiting_;GpuLoadPolicy loadPolicy_;ULONGLONG protectionStarted_=0;std::string protectionReason_;int feedbackDuty_=95;bool feedbackPaused_=true;size_t tickets_=0;bool producerDone_=false,sampleReady_=false;
     std::atomic<bool> monitorStop_{false},finished_{true},emergencyFault_{false},cleanupPending_{false},stopNotice_{false},stopCancelled_{false};
+    std::atomic<bool> cleanupFailed_{false},restartBlocked_{false};
     void push(Event event) {
         event.batch=config_.batch;
         if(event.kind==Event::Kind::Progress){for(auto it=events_.rbegin();it!=events_.rend();++it)if(it->task==event.task&&it->kind==Event::Kind::Progress){*it=std::move(event);notifyUi(notification_);return;}}
@@ -189,6 +190,9 @@ class Engine {
             auto previousTime=Clock::now();uint64_t previousCpu=budget_.cpuTime();
             while(!monitorStop_) {
                 if(log_.failed())throw std::runtime_error("Batch log write/flush failed; emergency summary attempted");
+                if(config_.device.index>=0&&!cancelled()){
+                    try{gate_.check();}catch(...){if(cancelled())return;throw;}
+                }
                 auto memory=budget_.sample();GpuSample sample;
                 auto now=Clock::now();uint64_t cpu=budget_.cpuTime();double interval=std::chrono::duration<double>(now-previousTime).count();
                 double cpuPercent=interval>=.5?(cpu-previousCpu)/100000.0/interval/std::max(1UL,GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)):-1;
@@ -229,7 +233,7 @@ class Engine {
             if(phase_==Phase::Running&&sampleReady_) {
                 size_t next=tasks_.size();for(size_t i=0;i<tasks_.size();++i)if(tasks_[i].stage==Stage::Pending){next=i;break;}
                 if(next==tasks_.size())return false;
-                auto& task=tasks_[next];uint64_t need=memoryReservation(task.w,task.h,config_.scale);
+                auto& task=tasks_[next];uint64_t need=memoryReservation(task.w,task.h,config_.scale,config_.device.index>=0);
                 if(need>budget_.limit()){transition(next,Stage::Failed,L"图片所需内存超过容量预算");fault(L"内存容量不足，请取消后调整输入");continue;}
                 bool gpuAllowed=true;std::string gpuWait="gpu_admission";uint64_t workspace=gpuWorkspaceEstimate(config_.scale);
                 if(config_.device.index>=0&&workspace>gpu_.capacity){transition(next,Stage::Failed,L"GPU动态容量不足以容纳模型工作区估算");fault(L"GPU容量预算不足，请取消后手动选择其他设备");continue;}
@@ -260,20 +264,28 @@ class Engine {
                  double decodeSeconds=seconds(prepareStart);auto handoffStart=Clock::now();writePixels(task.input,image);
                  log_.write("task="+std::to_string(task.id)+" cpu_decode_seconds="+std::to_string(decodeSeconds)+" input_handoff_seconds="+std::to_string(seconds(handoffStart)));}
                 if(cancelled())break;
-                if(config_.device.index<0) {
+                {
+                    // Serialize launch/Job assignment with cancellation, never pipe I/O.
+                    std::lock_guard<std::mutex> launch(mutex_);
+                    if(phase_!=Phase::Running)break;
+                    if(config_.device.index<0) {
                     // The original CPU executable/CLI is retained: one image
                     // at a time, with multithreading inside that image.
                     worker.start(config_.exe,{task.input,task.raw,config_.models,std::to_wstring(config_.scale),std::to_wstring(config_.noise),std::to_wstring(config_.threads)},job_.get());
                 }else {
                     if(!worker.process())worker.start(config_.exe,{L"--serve",config_.models,std::to_wstring(config_.scale),std::to_wstring(config_.noise),std::to_wstring(std::min(config_.threads,2)),std::to_wstring(config_.device.index),config_.token,config_.device.key()},job_.get());
+                    }
+                }
+                if(config_.device.index>=0){
                     gpuSlot.bind(worker.pid());
                     Request request;request.batch=config_.batch;request.task=task.id;request.width=task.w;request.height=task.h;worker.send(request,task.input,task.raw);
                 }
                 if(config_.device.index<0){std::lock_guard<std::mutex> lock(mutex_);transition(index,Stage::Processing);}
-                auto lastProgress=Clock::now();const auto workerStart=lastProgress;bool done=false;
+                auto lastProgress=Clock::now();const auto workerStart=lastProgress;bool done=false,syncGapSeen=false;
                 while(!done&&!cancelled()) {
                     auto output=worker.lines();bool exited=worker.exited();if(exited){auto tail=worker.lines();output.insert(output.end(),tail.begin(),tail.end());}
                     for(const auto& line:output) {
+                        if(syncGapNotice(line))syncGapSeen=true;
                         if(line=="GPU_POLICY 1 duty_max=95"||line=="GPU_POLICY 1 duty_max=95\r")policyVerified=true;
                         if(config_.device.index>=0&&line.rfind("READY ",0)==0&&!policyVerified)throw std::runtime_error("GPU worker policy mismatch; use the complete matching package");
                         if(line.rfind("DEVICE_READY ",0)==0||line.rfind("READY ",0)==0)gpuSlot.commit();
@@ -293,6 +305,7 @@ class Engine {
                     if(!done)Sleep(25);
                 }
                 removeFile(task.input);if(cancelled())break;
+                if(!syncGapSeen)throw std::runtime_error("处理引擎版本不匹配，请完整解压新版程序和两个 worker。");
                 if(config_.device.index<0)worker.stop();
                 log_.write("task="+std::to_string(task.id)+" preparation_plus_inference_seconds="+std::to_string(seconds(taskStart))+" worker_wall_including_gate_seconds="+std::to_string(seconds(workerStart)));
                 {std::lock_guard<std::mutex> lock(mutex_);transition(index,Stage::WaitingEncode);encoding_.push_back(index);cv_.notify_all();}
@@ -350,27 +363,47 @@ cv_.notify_all();}
         joinThread(encoding);monitorStop_=true;joinThread(sampler);
         if(job_){JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
             ULONGLONG notice=0;
+            unsigned queryFailures=0;
             for(;;){bool queried=QueryInformationJobObject(job_.get(),JobObjectBasicAccountingInformation,&accounting,sizeof(accounting),nullptr)!=FALSE;
                 if(queried&&!accounting.ActiveProcesses)break;
+                if(queried)queryFailures=0;
+                else if(++queryFailures>=8){
+                    emergency("Job accounting unavailable after child joins; closing kill-on-close Job, restart required",GetLastError());
+                    restartBlocked_=true;cleanupFailed_=true;break;
+                }
                 cleanupPending_=true;if(GetTickCount64()>=notice){emergency("Job cleanup pending; new work forbidden",queried?0:GetLastError());notice=GetTickCount64()+5000;}Sleep(250);}
-            cleanupPending_=false;job_.reset();}
+            cleanupPending_=false;}
         bool wasCancelled=true;
         try{
             std::unique_lock<std::mutex> lock(mutex_);
+            job_.reset();
+            gate_.close();
             if(phase_==Phase::ErrorAwaitCancel)cv_.wait(lock,[&]{return phase_==Phase::Cancelling;});
-            wasCancelled=phase_==Phase::Cancelling;
+            wasCancelled=phase_==Phase::Cancelling||restartBlocked_;
             for(size_t i=0;i<tasks_.size();++i){auto& task=tasks_[i];
                 try{if(!terminal(task.stage))transition(i,Stage::Cancelled);}catch(...){task.stage=Stage::Cancelled;emergency("cancel state notification unavailable");}
                 release(task);
                 bool clean=removeFile(task.input);clean=removeFile(task.raw)&&clean;
                 try{clean=removeFile(task.raw+L".part")&&clean;clean=removeFile(task.png+L".part")&&clean;}catch(...){clean=false;emergency("cleanup path allocation failed");}
-                if(!clean){emergency("task file cleanup incomplete");}
+                if(!clean){cleanupFailed_=true;emergency("task file cleanup incomplete");}
                 task.disk.reset();
             }
             reserved_=0;tickets_=0;admitted_=0;waiting_.clear();feedbackDuty_=95;feedbackPaused_=true;loadPolicy_=GpuLoadPolicy{};protectionStarted_=0;protectionReason_.clear();phase_=Phase::Stopped;
-            try{log_.write("STOPPED cancelled="+std::to_string(wasCancelled)+" wall_seconds="+std::to_string(seconds(started))+" worker_processes_confirmed_zero=1");Event event;event.kind=Event::Kind::Stopped;event.cancelled=wasCancelled;push(std::move(event));}
-            catch(...){emergency("stop notification allocation failed; atomic notice retained");}
-        }catch(...){panic("coordinator cleanup exception");cleanupPending_=true;return;}
+            try{log_.write("STOPPED cancelled="+std::to_string(wasCancelled)+" wall_seconds="+std::to_string(seconds(started))+" worker_processes_confirmed_zero="+std::to_string(!restartBlocked_));}
+            catch(...){emergency("stop log allocation failed; atomic notice retained");}
+        }catch(...){
+            // All producer, encoder and monitor threads have already joined.
+            // No allocation or event queue is needed to publish the fallback.
+            emergency("coordinator cleanup exception; restart required");
+            cleanupFailed_=true;restartBlocked_=true;wasCancelled=true;
+            try{
+                std::lock_guard<std::mutex> lock(mutex_);
+                job_.reset();gate_.close();
+                for(auto& task:tasks_){release(task);task.disk.reset();}
+                phase_=Phase::Stopped;
+            }catch(...){emergency("cleanup fallback failed; exit only");}
+        }
+        cleanupPending_=false;
         stopCancelled_=wasCancelled;stopNotice_=true;
     }
 public:
@@ -378,6 +411,8 @@ public:
     bool done()const{return finished_.load(std::memory_order_acquire);}
     bool emergencyFault()noexcept{return emergencyFault_.exchange(false);}
     bool cleanupPending()const{return cleanupPending_;}
+    bool cleanupFailed()const{return cleanupFailed_;}
+    bool restartBlocked()const{return restartBlocked_;}
     bool takeStopped(bool& cancelled){
         if(!done())return false;
         std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
@@ -387,16 +422,19 @@ public:
     }
     ~Engine(){cancel();join();}
     void start(Config config,std::vector<Task> tasks) {
+        if(restartBlocked_)throw std::runtime_error("Restart required after cleanup failure");
         join();std::lock_guard<std::mutex> lock(mutex_);if(!budget_.ready())throw std::runtime_error("Aggregate resource limits not available");
+        cleanupFailed_=false;
         batchStart_=Clock::now();config_=std::move(config);tasks_=std::move(tasks);events_.clear();encoding_.clear();producerDone_=sampleReady_=false;monitorStop_=false;
         reserved_=0;tickets_=0;admitted_=0;waiting_.clear();feedbackDuty_=95;feedbackPaused_=true;loadPolicy_=GpuLoadPolicy{};protectionStarted_=0;protectionReason_.clear();phase_=Phase::Stopped;
-        log_.open(config_.logs,config_.batch);log_.write("batch="+std::to_string(config_.batch)+" gpu="+std::to_string(config_.device.index)+" concurrency="+std::to_string(config_.concurrency)+" scale="+std::to_string(config_.scale)+" noise="+std::to_string(config_.noise)+" threads="+std::to_string(config_.threads)+" tile=200 cpu_hard_cap=80 memory_limit="+std::to_string(budget_.limit())+" GPU_load_target=95 latched_load_target=80 duty_initial=95 duty_max=95 policy=two_distinct_valid_samples_ge95");
+        log_.open(config_.logs,config_.batch);log_.write("batch="+std::to_string(config_.batch)+" gpu="+std::to_string(config_.device.index)+" concurrency="+std::to_string(config_.concurrency)+" scale="+std::to_string(config_.scale)+" noise="+std::to_string(config_.noise)+" threads="+std::to_string(config_.threads)+" tile=200 syncgap=grid cpu_hard_cap=80 memory_limit="+std::to_string(budget_.limit())+" GPU_load_target=95 latched_load_target=80 duty_initial=95 duty_max=95 policy=two_distinct_valid_samples_ge95");
         log_.write(utf8(config_.hardware));
-        job_=cleanupJob();gate_.close();if(config_.device.index>=0)gate_.open(config_.token,true);
+        try{job_=cleanupJob();gate_.close();if(config_.device.index>=0)gate_.open(config_.token,true);}
+        catch(...){gate_.close();job_.reset();throw;}
         phase_=Phase::Running;finished_=false;emergencyFault_=false;
         stopNotice_=false;
         try{coordinator_=std::thread([this]()noexcept{coordinate();finished_.store(true,std::memory_order_release);notifyUi(notification_);});}
-        catch(...){finished_=true;phase_=Phase::Stopped;throw;}
+        catch(...){gate_.close();job_.reset();finished_=true;phase_=Phase::Stopped;throw;}
     }
     void cancel(){
         std::lock_guard<std::mutex> lock(mutex_);if(phase_==Phase::Stopped)return;
@@ -427,3 +465,4 @@ public:
     std::deque<Event> drain(){std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);std::deque<Event> out;if(lock.owns_lock())out.swap(events_);return out;}
 };
 }
+

@@ -31,9 +31,3 @@ pwsh -File ./source/build-main.ps1 -ToolsRoot C:/tools/w64devkit -BuildRoot C:/b
 ```
 
 此脚本调用同一 `build.ps1 -MainOnly` 流程和 CMake 主程序目标，使用相同的版本生成、编译选项和发布校验，不再维护独立的 windres/g++ 命令。只构建主程序时不需要 Vulkan SDK，但仍需要 CMake、Ninja 和完整自有/第三方源码配置。
-
-## 本次交付的实际构建
-
-本次在 Linux 交叉编译 Windows x64 的三个生产 EXE，使用 Ubuntu GCC 13-posix（安装包 13.2.0）、MinGW-w64 11.0.1、CMake 和 Ninja。具体工具版本、参数、生成文件、源码与成品哈希见 `review/build-record.json`。构建记录列出 Linux 下为交叉 windres 指定的预处理器参数；Windows 原生 MinGW 构建不需要这些路径设置。
-
-本次没有修改 realcugan.cpp、realcugan.h、worker.cpp、8 个模型以及第三方源码。独立辅助逻辑检查和版本生成/自动重配置检查见 review。Windows GUI、真实 GPU 推理以及新单图保存流程仍需 Windows 运行回归，本轮未执行。开发包不含 EXE、编译工具或构建缓存；直接使用请下载用户包。

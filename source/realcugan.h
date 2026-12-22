@@ -22,8 +22,7 @@ public:
     int scale=0;
     int prepadding=0;
     int tilesize = 200;
-    int syncgap = 0;
-    bool tta_mode = false;
+
 
 private:
     ncnn::Net ncnnNet;
@@ -31,4 +30,4 @@ private:
 
 #endif // REALCUGAN_H
 
-typedef std::string path_t;
+

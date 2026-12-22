@@ -37,9 +37,21 @@ public:
 // One process-local coordinator owns promises for all child processes and the
 // actual D3D preview adapter. Observed bytes and promises for the SAME owner
 // are reconciled with max(), rather than adding the same allocation twice.
+enum class PreviewReason { Ready, Missing, Initializing, Failed, Stale, Capacity, Memory, Surface, Upload, Device, Limited, Count };
+struct PreviewDecision {
+    PreviewReason reason=PreviewReason::Ready;
+    UINT interval=0;
+    uint64_t age=0,limit=0,projectedBytes=0,requested=0;
+    bool transient()const{return reason==PreviewReason::Initializing||reason==PreviewReason::Failed||reason==PreviewReason::Stale;}
+};
+inline PreviewDecision previewPolicy(bool failed,bool sampled,uint64_t age,uint64_t limit,uint64_t total,uint64_t requested,double utilization){
+    using R=PreviewReason;
+    auto reason=failed?R::Failed:!sampled?R::Initializing:age>2500?R::Stale:total>limit?R::Capacity:R::Ready;
+    return {reason,utilization>=95?100u:utilization>75?33u:0u,age,limit,total,requested};
+}
 class GpuBudget {
     struct Claim {uint64_t id=0,bytes=0;DWORD pid=0;bool pending=true;uint64_t commitAfter=UINT64_MAX;};
-    struct Node {Device device;std::unique_ptr<GpuMonitor> monitor;GpuSample sample;ULONGLONG sampled=0,readyAfter=0,lastTouch=GetTickCount64();uint64_t epoch=0;bool failed=false;std::vector<Claim> claims;};
+    struct Node {Device device;std::string pendingUuid;bool refresh=false;std::unique_ptr<GpuMonitor> monitor;GpuSample sample;ULONGLONG sampled=0,readyAfter=0,lastTouch=GetTickCount64();uint64_t epoch=0;bool failed=false;std::vector<Claim> claims;};
     AppBudget& app_;
     std::mutex mutex_;std::condition_variable cv_;std::vector<std::shared_ptr<Node>> nodes_;
     std::thread thread_;std::atomic<bool> stop_{false},done_{true};uint64_t next_=0;
@@ -61,10 +73,24 @@ class GpuBudget {
                  nodes_.erase(std::remove_if(nodes_.begin(),nodes_.end(),[](const std::shared_ptr<Node>& node){return node->claims.empty()&&GetTickCount64()-node->lastTouch>60000;}),nodes_.end());}
                 if(stop_)break;
                 for(const auto& node:nodes){if(stop_)break;try{
-                    if(!node->monitor){auto monitor=std::make_unique<GpuMonitor>();monitor->initialize(node->device);node->monitor=std::move(monitor);node->readyAfter=GetTickCount64()+1000;continue;}
+                    Device requested;
+                    {std::lock_guard<std::mutex> guard(mutex_);
+                        if(!node->monitor||node->refresh||!node->pendingUuid.empty()){
+                            requested=node->device;
+                            if(!node->pendingUuid.empty())requested.uuid=node->pendingUuid;
+                        }}
+                    if(requested.luidValid){
+                        auto monitor=std::make_unique<GpuMonitor>();monitor->initialize(requested);
+                        node->monitor=std::move(monitor);
+                        std::lock_guard<std::mutex> guard(mutex_);
+                        if(node->device.unified!=requested.unified||node->device.capacity!=requested.capacity)continue;
+                        node->refresh=false;node->failed=false;node->device.uuid=requested.uuid;
+                        if(node->pendingUuid==requested.uuid)node->pendingUuid.clear();
+                        node->sampled=0;node->sample={};node->readyAfter=GetTickCount64()+1000;continue;
+                    }
                     if(GetTickCount64()<node->readyAfter)continue;
                     auto sample=node->monitor->sample(app_.processes());
-                    std::lock_guard<std::mutex> lock(mutex_);if(!node->failed){sample.previousId=node->sample.sampleId;sample.previousTick=node->sample.sampleTick;sample.previousUtilization=node->sample.utilization;}sample.sampleId=node->epoch+1;sample.sampleTick=GetTickCount64();node->sample=std::move(sample);node->sampled=GetTickCount64();node->failed=false;++node->epoch;
+                    std::lock_guard<std::mutex> lock(mutex_);if(node->refresh)continue;if(!node->failed){sample.previousId=node->sample.sampleId;sample.previousTick=node->sample.sampleTick;sample.previousUtilization=node->sample.utilization;}sample.sampleId=node->epoch+1;sample.sampleTick=GetTickCount64();node->sample=std::move(sample);node->sampled=GetTickCount64();node->failed=false;++node->epoch;
                     for(auto& claim:node->claims)if(claim.pending&&claim.commitAfter<=node->epoch)claim.pending=false;
                 }catch(const std::exception& error){emergency(error.what());std::lock_guard<std::mutex> lock(mutex_);node->failed=true;}
                  catch(...){emergency("GPU sampling exception");std::lock_guard<std::mutex> lock(mutex_);node->failed=true;}}
@@ -75,9 +101,20 @@ class GpuBudget {
 public:
     explicit GpuBudget(AppBudget& app):app_(app){}
     ~GpuBudget(){stop();}
-    void registerDevice(const Device& device){if(!device.luidValid||!device.capacity)throw std::runtime_error("GPU stable identity/capacity missing");
+    void registerDevice(const Device& device,bool existingOnly=false){if(!device.luidValid||!device.capacity)throw std::runtime_error("GPU stable identity/capacity missing");
         std::lock_guard<std::mutex> lock(mutex_);if(stop_)throw std::runtime_error("GPU coordinator is shutting down");
-        if(!find(device)){if(nodes_.size()>=32)throw std::runtime_error("GPU coordinator adapter limit reached; cancel before continuing");auto node=std::make_shared<Node>();node->device=device;nodes_.push_back(std::move(node));}
+        if(auto existing=find(device)){
+            // Probe metadata supersedes a provisional DXGI identity. Keep all active claims.
+            if(device.index>=0&&existing->device.index<0){
+                existing->device.index=device.index;
+                if(existing->device.unified!=device.unified||existing->device.capacity!=device.capacity){
+                    existing->device.unified=device.unified;existing->device.capacity=device.capacity;
+                    existing->refresh=true;existing->sampled=0;existing->sample={};
+                }
+            }
+            if(device.vendor==0x10de&&existing->device.vendor==device.vendor&&existing->device.uuid.empty()&&!device.uuid.empty())
+                existing->pendingUuid=device.uuid;
+        }else{if(existingOnly)return;if(nodes_.size()>=32)throw std::runtime_error("GPU coordinator adapter limit reached; cancel before continuing");auto node=std::make_shared<Node>();node->device=device;nodes_.push_back(std::move(node));}
         if(!thread_.joinable()){done_=false;try{thread_=std::thread([this]{work();});}catch(...){done_=true;throw;}}cv_.notify_all();}
     bool snapshot(const Device& device,GpuSample& sample,bool& failed){std::lock_guard<std::mutex> lock(mutex_);auto node=find(device);failed=!node||node->failed;if(!node||!node->sampled||GetTickCount64()-node->sampled>2500)return false;sample=node->sample;sample.sampleId=node->epoch;sample.sampleTick=node->sampled;return !failed;}
     std::string diagnostics(const Device& device){
@@ -85,8 +122,7 @@ public:
         uint64_t pending=0,committed=0,unbound=0;for(const auto& claim:node->claims){if(claim.pending)pending+=claim.bytes;else committed+=claim.bytes;if(!claim.pid)unbound+=claim.bytes;}
         return "gpu_claims="+std::to_string(node->claims.size())+" pending_bytes="+std::to_string(pending)+" committed_promises="+std::to_string(committed)+" unbound_bytes="+std::to_string(unbound)+" projected_bytes="+std::to_string(projected(*node))+" sample_epoch="+std::to_string(node->epoch)+" sample_age_ms="+std::to_string(node->sampled?GetTickCount64()-node->sampled:UINT64_MAX);
     }
-    bool canReserve(const Device& device,uint64_t bytes){std::lock_guard<std::mutex> lock(mutex_);auto node=find(device);
-        return node&&!node->failed&&node->sampled&&GetTickCount64()-node->sampled<=2500&&projected(*node,bytes)<=node->sample.capacity;}
+
     uint64_t reserve(const Device& device,uint64_t bytes,DWORD pid){std::lock_guard<std::mutex> lock(mutex_);auto node=find(device);
         if(!node||node->failed||!node->sampled||GetTickCount64()-node->sampled>2500||projected(*node,bytes)>node->sample.capacity)return 0;
         uint64_t id=++next_;node->claims.push_back({id,bytes,pid});return id;}
@@ -94,7 +130,16 @@ public:
     void commit(uint64_t id){std::lock_guard<std::mutex> lock(mutex_);for(auto& node:nodes_)for(auto& claim:node->claims)if(claim.id==id){if(claim.commitAfter==UINT64_MAX)claim.commitAfter=node->epoch+1;return;}}
     void release(uint64_t id) noexcept {try{std::lock_guard<std::mutex> lock(mutex_);for(auto& node:nodes_)node->claims.erase(std::remove_if(node->claims.begin(),node->claims.end(),[&](const Claim& claim){return claim.id==id;}),node->claims.end());}catch(...){emergency("GPU reservation release failed");}}
     bool admitted(const Device& device){std::lock_guard<std::mutex> lock(mutex_);auto node=find(device);return node&&!node->failed&&node->sampled&&GetTickCount64()-node->sampled<=2500&&projected(*node)<=node->sample.capacity;}
-    bool previewPermit(const Device& device) noexcept {try{std::lock_guard<std::mutex> lock(mutex_);auto node=find(device);return node&&!node->failed&&node->sampled&&GetTickCount64()-node->sampled<=2500&&node->sample.utilization<=75&&projected(*node)<=node->sample.capacity;}catch(...){return false;}}
+    // Short-lived load changes only affect scheduling. Missing telemetry or
+    // exhausted capacity still block GPU submission and new allocations.
+    PreviewDecision previewDecision(const Device& device,uint64_t bytes=0) noexcept {
+        try{std::lock_guard<std::mutex> lock(mutex_);auto node=find(device);
+            if(!node)return {PreviewReason::Missing,0,0,0,0,bytes};
+            return previewPolicy(node->failed,node->sampled!=0,node->sampled?GetTickCount64()-node->sampled:0,
+                node->sample.capacity,projected(*node,bytes),bytes,node->sample.utilization);
+        }catch(...){return {PreviewReason::Failed};}
+    }
+
     void requestStop() noexcept {stop_=true;cv_.notify_all();}
     bool done()const{return done_.load(std::memory_order_acquire);}
     void stop(){requestStop();if(thread_.joinable())thread_.join();}

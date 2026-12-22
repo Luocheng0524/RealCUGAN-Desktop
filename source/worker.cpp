@@ -116,10 +116,13 @@ int serve(int argc,wchar_t** argv) {
     if(gpu>=0){puts("GPU_POLICY 1 duty_max=95");fflush(stdout);}
     auto begin=Clock::now();RealCUGAN engine(threads(count),gpu);engine.model_directory=argv[2];
     printf("DEVICE_READY %.3f\n",elapsed(begin));fflush(stdout);
-    if(gpu>=0)gate.begin();
-    begin=Clock::now();
-    try{engine.load(scale,noise);}catch(...){if(gpu>=0)gate.end();throw;}
-    if(gpu>=0)gate.end();
+    {
+        gate.begin();
+        struct LoadRelease {Batch::GpuGate& gate;~LoadRelease(){gate.end();}} release{gate};
+        begin=Clock::now();
+        engine.load(scale,noise);
+    }
+    gate.check();
     printf("READY %.3f\n",elapsed(begin));fflush(stdout);
     bool firstTile=true;Clock::time_point tileStart;double budgetWait=0;
     engine.on_tile_begin=[&](){auto wait=Clock::now();if(gpu>=0)gate.begin();budgetWait+=elapsed(wait);tileStart=Clock::now();};
@@ -134,6 +137,7 @@ int serve(int argc,wchar_t** argv) {
         engine.on_progress=[=](int percent,long remaining){printf("PROGRESS %llu %llu %d %ld\n",(unsigned long long)batch,(unsigned long long)task,percent,remaining);fflush(stdout);};
         try{printf("START %llu %llu\n",(unsigned long long)batch,(unsigned long long)task);fflush(stdout);begin=Clock::now();budgetWait=0;
             auto times=processImage(engine,input,output,scale,request.width,request.height);
+            gate.check();
             printf("TIMINGS %llu %llu decode_ms=%.3f infer_wall_ms=%.3f budget_wait_ms=%.3f handoff_ms=%.3f\n",(unsigned long long)batch,(unsigned long long)task,times.decode,times.inference,budgetWait,times.handoff);
             printf("DONE %llu %llu %.3f\n",(unsigned long long)batch,(unsigned long long)task,elapsed(begin));fflush(stdout);}
         catch(const std::exception& error){printf("FAILED %llu %llu %s\n",(unsigned long long)batch,(unsigned long long)task,error.what());fflush(stdout);throw;}
